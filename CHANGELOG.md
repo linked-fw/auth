@@ -1,5 +1,11 @@
 # @\_linked/auth
 
+## 4.0.1
+
+### Patch Changes
+
+- [#194](https://github.com/linked-fw/auth/pull/194) [`e66e27b`](https://github.com/linked-fw/auth/commit/e66e27b42460b47ce7ff23d50ac577730c5548cb) Thanks [@abdipramana](https://github.com/abdipramana)! - Fix email/password sign-in for accounts created through a temporary session when the application configures a custom account shape. The email fallback now uses the configured account shape to find the account and its existing password credential.
+
 ## 4.0.0
 
 ### Major Changes
