@@ -22,6 +22,10 @@ export type AuthenticationResult =
     } & RefreshTokenExpiry)
   | {
       error: string;
+      /**
+       * `'rate_limited'` and `'retry'` (a failure on the server) say nothing about the session:
+       * a client keeps it and asks again. Any other error means the session is gone.
+       */
       action?: string;
       /** With `action: 'rate_limited'`: seconds until another attempt is accepted. */
       retryAfter?: number;

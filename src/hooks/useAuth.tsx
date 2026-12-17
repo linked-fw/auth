@@ -55,6 +55,29 @@ import { useNavigate } from 'react-router-dom';
 
 export const ENFORCE_SIGNED_IN = 'ENFORCE_SIGNIN';
 
+/** Pauses between session checks at page load that got no answer (then it stops validating). */
+const LOAD_CHECK_RETRY_MS = [500, 1000, 2000, 4000];
+/** The longest pause, even when the server's `retryAfter` asks for more. */
+const MAX_LOAD_CHECK_PAUSE_MS = 30_000;
+
+/** What one session check learned: only `signed-out` ends the session. */
+type SessionCheck =
+  | { outcome: 'confirmed'; result: AuthenticationResponse }
+  | { outcome: 'signed-out' }
+  | { outcome: 'unanswered'; retryAfter?: number };
+
+/**
+ * A `validateToken` answer that says nothing about the session: none at all (a server error),
+ * a rate limit, or a failure on the server (`action: 'retry'`).
+ */
+function isUnanswered(response: any): boolean {
+  return (
+    !response ||
+    response.action === 'rate_limited' ||
+    response.action === 'retry'
+  );
+}
+
 /**
  * Keep the previous object when the new one holds the same data. Every refresh delivers a new
  * `user`/`userAccount` object; replacing an unchanged one would re-run every effect that depends
@@ -314,6 +337,51 @@ function useProvideAuth(signinRoute: string = '') {
       );
     }
 
+    // The check at page load signs out only when the server refuses the session. Without an
+    // answer (offline, a server failure, a rate limit) it keeps the tokens, stays `validating`
+    // and asks again: after a pause (at least `retryAfter`), or as soon as the browser is back
+    // online. After the last pause it stops validating, still keeping the tokens: coming back
+    // online, or the next page load, checks again.
+    let stopped = false;
+    let wake: (() => void) | undefined;
+    let pause: ReturnType<typeof setTimeout> | undefined;
+    const waitFor = (ms: number) =>
+      new Promise<void>((resolve) => {
+        wake = resolve;
+        pause = setTimeout(resolve, ms);
+      });
+    const onOnline = () => {
+      if (wake) wake();
+      else if (!stopped && !checking && lastCheck === 'unanswered') checkAtLoad();
+    };
+    let lastCheck: SessionCheck['outcome'] | undefined;
+    let checking = false;
+    const checkAtLoad = async () => {
+      checking = true;
+      try {
+        await retryUntilAnswered();
+      } finally {
+        checking = false;
+      }
+    };
+    const retryUntilAnswered = async () => {
+      for (let attempt = 0; ; attempt++) {
+        const check = await checkSession();
+        lastCheck = check.outcome;
+        if (stopped || check.outcome !== 'unanswered') return;
+        if (attempt >= LOAD_CHECK_RETRY_MS.length) return;
+        const delay = Math.min(
+          MAX_LOAD_CHECK_PAUSE_MS,
+          Math.max(LOAD_CHECK_RETRY_MS[attempt], (check.retryAfter ?? 0) * 1000)
+        );
+        await waitFor(delay);
+        clearTimeout(pause);
+        wake = undefined;
+        if (stopped) return;
+      }
+    };
+    if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
+
     const init = async () => {
       if (isNativeTokenStorage()) {
         // native: the stored access token is sent as the Authorization header
@@ -322,17 +390,21 @@ function useProvideAuth(signinRoute: string = '') {
       }
       if (!auth) {
         // No auth from a server render (apps, or an access cookie that expired). With a session
-        // to refresh, validateToken renews it; without one, the user is simply signed out.
+        // to refresh, the check renews it; without one, the user is simply signed out.
         if (isNativeTokenStorage() || hasSessionHint()) {
           setValidating(true);
-          await validateToken();
+          await checkAtLoad();
         }
-        setValidating(false);
+        if (!stopped) setValidating(false);
       }
     };
     init();
 
     return () => {
+      stopped = true;
+      clearTimeout(pause);
+      wake?.();
+      if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
       unregisterRefresh();
       removeVisibilityRefresh();
     };
@@ -669,28 +741,45 @@ function useProvideAuth(signinRoute: string = '') {
   };
 
   /**
-   * Check whether the session is still valid (refreshing it if the access token expired).
-   *
-   * @returns the authentication response, or false when signed out
+   * Ask the server about the session. Only a refusal signs out; without an answer (the request
+   * failed, an empty or `retry` answer, a rate limit) the session and its tokens are kept.
    */
-  const validateToken = async () => {
+  const checkSession = async (): Promise<SessionCheck> => {
+    let response;
     try {
-      const response = await callValidateToken();
-      if (!response || response.error) {
-        await undoSignin();
-        return false;
-      }
-      return updateAuth({
+      response = await callValidateToken();
+    } catch (err) {
+      console.warn('@_linked/auth: could not check the session', err);
+      return { outcome: 'unanswered' };
+    }
+    if (isUnanswered(response)) {
+      return { outcome: 'unanswered', retryAfter: response?.retryAfter };
+    }
+    if (response.error) {
+      await undoSignin();
+      return { outcome: 'signed-out' };
+    }
+    return {
+      outcome: 'confirmed',
+      result: updateAuth({
         auth: response.auth,
         accessToken: response.accessToken,
         refreshToken: response.refreshToken,
         refreshTokenExpiresIn: response.refreshTokenExpiresIn,
         refreshTokenExpiresAt: response.refreshTokenExpiresAt,
-      });
-    } catch (err) {
-      await undoSignin();
-      return false;
-    }
+      }),
+    };
+  };
+
+  /**
+   * Check whether the session is still valid (refreshing it if the access token expired).
+   *
+   * @returns the authentication response, or false when signed out or when the server could not
+   *   answer (then the session is kept)
+   */
+  const validateToken = async () => {
+    const check = await checkSession();
+    return check.outcome === 'confirmed' ? check.result : false;
   };
 
   /**
@@ -705,8 +794,8 @@ function useProvideAuth(signinRoute: string = '') {
       console.warn('@_linked/auth: could not refresh the session', err);
       return false;
     }
-    if (!response) {
-      // no answer (server error): keep the session, the next attempt may succeed
+    if (isUnanswered(response)) {
+      // no answer (a server failure, a rate limit): keep the session, the next attempt may succeed
       return false;
     }
     if (response.error || !response.accessToken) {

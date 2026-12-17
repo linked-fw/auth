@@ -636,3 +636,28 @@ test('a suspicious token (bad signature) is logged once, not on every request', 
     warn.mock.restore();
   }
 });
+
+// A server-side failure says nothing about the session: the client must be able to tell it
+// apart from a refused token, or it signs the user out over a store outage.
+test('validateToken answers a server-side failure with action "retry", a refused token without it', async () => {
+  const { refreshToken } = await signin();
+  class FailingProvider extends TestProvider {
+    async refreshSession() {
+      throw new Error('store unavailable');
+    }
+  }
+  const error = mock.method(console, 'error', () => {});
+  try {
+    const failed = await serving(new FailingProvider(null, fakeLincdServer), requestWith()).validateToken(
+      refreshToken
+    );
+    assert.equal(failed.action, 'retry');
+    assert.ok(failed.error, 'still an error for callers that only read error');
+  } finally {
+    error.mock.restore();
+  }
+  // positive control: a token the server refuses is a definite answer, not a retry
+  const refused = await refresh('not-a-real-refresh-token');
+  assert.ok(refused.error);
+  assert.equal(refused.action, undefined);
+});

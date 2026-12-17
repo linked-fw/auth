@@ -338,6 +338,14 @@ useEffect(() => {
 }, []);
 ```
 
+`validateToken` also resolves `false` when the server could not answer (offline, a server failure,
+a rate limit). Then the session is kept: only a refused session signs the user out. The check
+`ProvideAuth` runs at page load works the same way: without an answer it keeps the tokens, stays
+`validating` and asks again (after a short pause, at least the server's `retryAfter`, or as soon as
+the browser is back online). After a few attempts it stops validating but still keeps the tokens,
+so coming back online or the next page load checks again. A failure on the server answers
+`validateToken` with `action: 'retry'`, a rate limit with `action: 'rate_limited'`.
+
 ### Sign-in and reset answers
 
 Sign-in and password reset give the same answer whether or not an account exists for the email,

@@ -2899,8 +2899,11 @@ export default class AuthBackendProvider extends BackendProvider {
       };
     } catch (err) {
       console.error('@_linked/auth: token validation failed', err);
+      // A failure on this side (e.g. the store) says nothing about the session: `action: 'retry'`
+      // tells the client to keep it and ask again, rather than sign the user out.
       return {
         error: 'Token decoding error',
+        action: 'retry',
       };
     }
   }
