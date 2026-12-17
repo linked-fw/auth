@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Server } from '@_linked/server-utils/utils/Server';
 import { packageName } from '../package.js';
 import { Authentication } from '../shapes/Authentication.js';
@@ -57,14 +57,38 @@ export const ENFORCE_SIGNED_IN = 'ENFORCE_SIGNIN';
 
 /** Pauses between session checks at page load that got no answer (then it stops validating). */
 const LOAD_CHECK_RETRY_MS = [500, 1000, 2000, 4000];
-/** The longest pause, even when the server's `retryAfter` asks for more. */
-const MAX_LOAD_CHECK_PAUSE_MS = 30_000;
+/**
+ * The longest pause the page-load check waits on its loading screen. A server asking for longer
+ * (`retryAfter`) ends the check at once, keeping the tokens; one quiet check follows that pause.
+ */
+const MAX_LOAD_CHECK_PAUSE_MS = 4000;
+/** The longest wait before that quiet check. */
+const MAX_QUIET_RECHECK_MS = 5 * 60_000;
 
-/** What one session check learned: only `signed-out` ends the session. */
+/** `retryAfter` (seconds) in milliseconds: 0 when absent or not a usable number. */
+function retryAfterMs(value: unknown): number {
+  const seconds = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+}
+
+/**
+ * What one session check learned: only `signed-out` ends the session. `superseded`: the session
+ * changed (a sign-in or sign-out) while the check was under way, so its answer was dropped.
+ */
 type SessionCheck =
   | { outcome: 'confirmed'; result: AuthenticationResponse }
   | { outcome: 'signed-out' }
-  | { outcome: 'unanswered'; retryAfter?: number };
+  | { outcome: 'superseded' }
+  | { outcome: 'unanswered'; retryAfter?: unknown };
+
+/**
+ * `ENFORCE_SIGNIN` is registered once per runtime (server-utils cannot unregister a handler) and
+ * calls the handler of the `ProvideAuth` that is mounted now, not of every one ever mounted.
+ */
+const enforceSignedIn = sharedState('@_linked/auth', 'enforceSignedIn', () => ({
+  registered: false,
+  handler: undefined as undefined | (() => void),
+}));
 
 /**
  * A `validateToken` answer that says nothing about the session: none at all (a server error),
@@ -284,6 +308,10 @@ function useProvideAuth(signinRoute: string = '') {
   const [validating, setValidating] = useState<boolean>(
     defaultAuth ? false : true
   );
+  /** Bumped by every sign-in, refresh and sign-out: a check answered after a change is dropped. */
+  const sessionGeneration = useRef(0);
+  /** Bumped when the server refuses a refresh (not when it gives no answer). */
+  const refusedRefreshes = useRef(0);
   useQueryContext('user', user, SchemaPerson);
   useQueryContext('userAccount', userAccount, UserAccount);
 
@@ -310,13 +338,23 @@ function useProvideAuth(signinRoute: string = '') {
 
   useEffect(() => {
     // A call the server refused because the request was not signed in: most often an access
-    // token that expired while the tab slept. Try one refresh before signing out.
-    Server.registerActionHandler(ENFORCE_SIGNED_IN, ({ preventDefault }) => {
-      preventDefault();
+    // token that expired while the tab slept. Try one refresh, and sign out only when the server
+    // refused the session: a refresh without an answer keeps it, as every refresh does.
+    const onEnforceSignedIn = () => {
+      const refusedBefore = refusedRefreshes.current;
       refreshAccessToken().then((ok) => {
-        if (!ok) signout();
+        if (!ok && refusedRefreshes.current !== refusedBefore) signout();
       });
-    });
+    };
+    enforceSignedIn.handler = onEnforceSignedIn;
+    if (!enforceSignedIn.registered) {
+      enforceSignedIn.registered = true;
+      Server.registerActionHandler(ENFORCE_SIGNED_IN, ({ preventDefault }) => {
+        if (!enforceSignedIn.handler) return;
+        preventDefault();
+        enforceSignedIn.handler();
+      });
+    }
 
     // Keep the session alive: refresh shortly before the access token expires (single flight),
     // again when the tab wakes up with a stale token, and once after a 401 (with one retry).
@@ -339,25 +377,34 @@ function useProvideAuth(signinRoute: string = '') {
 
     // The check at page load signs out only when the server refuses the session. Without an
     // answer (offline, a server failure, a rate limit) it keeps the tokens, stays `validating`
-    // and asks again: after a pause (at least `retryAfter`), or as soon as the browser is back
-    // online. After the last pause it stops validating, still keeping the tokens: coming back
-    // online, or the next page load, checks again.
+    // and asks again: after a short pause (at least `retryAfter`), or as soon as the browser is
+    // back online. After the last pause, or when the server asks for a longer one, it stops
+    // validating, still keeping the tokens: coming back online, a quiet check after `retryAfter`,
+    // or the next page load checks again, unless the user signed in or out in the meantime.
     let stopped = false;
     let wake: (() => void) | undefined;
     let pause: ReturnType<typeof setTimeout> | undefined;
+    let quietRecheck: ReturnType<typeof setTimeout> | undefined;
+    let checking = false;
+    /** The session generation when the check gave up, while a re-check may still run. */
+    let gaveUpAt: number | undefined;
     const waitFor = (ms: number) =>
       new Promise<void>((resolve) => {
         wake = resolve;
         pause = setTimeout(resolve, ms);
       });
+    const recheck = () => {
+      if (stopped || checking || gaveUpAt !== sessionGeneration.current) return;
+      checkAtLoad();
+    };
     const onOnline = () => {
       if (wake) wake();
-      else if (!stopped && !checking && lastCheck === 'unanswered') checkAtLoad();
+      else recheck();
     };
-    let lastCheck: SessionCheck['outcome'] | undefined;
-    let checking = false;
     const checkAtLoad = async () => {
       checking = true;
+      gaveUpAt = undefined;
+      clearTimeout(quietRecheck);
       try {
         await retryUntilAnswered();
       } finally {
@@ -365,19 +412,23 @@ function useProvideAuth(signinRoute: string = '') {
       }
     };
     const retryUntilAnswered = async () => {
+      const generation = sessionGeneration.current;
       for (let attempt = 0; ; attempt++) {
         const check = await checkSession();
-        lastCheck = check.outcome;
         if (stopped || check.outcome !== 'unanswered') return;
-        if (attempt >= LOAD_CHECK_RETRY_MS.length) return;
-        const delay = Math.min(
-          MAX_LOAD_CHECK_PAUSE_MS,
-          Math.max(LOAD_CHECK_RETRY_MS[attempt], (check.retryAfter ?? 0) * 1000)
-        );
-        await waitFor(delay);
+        const wanted = retryAfterMs(check.retryAfter);
+        if (attempt >= LOAD_CHECK_RETRY_MS.length || wanted > MAX_LOAD_CHECK_PAUSE_MS) {
+          gaveUpAt = generation;
+          if (wanted > 0) {
+            quietRecheck = setTimeout(recheck, Math.min(wanted, MAX_QUIET_RECHECK_MS));
+          }
+          return;
+        }
+        await waitFor(Math.max(LOAD_CHECK_RETRY_MS[attempt], wanted));
         clearTimeout(pause);
         wake = undefined;
-        if (stopped) return;
+        // stopped, or the user signed in or out meanwhile: this check has nothing left to do
+        if (stopped || sessionGeneration.current !== generation) return;
       }
     };
     if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
@@ -403,7 +454,9 @@ function useProvideAuth(signinRoute: string = '') {
     return () => {
       stopped = true;
       clearTimeout(pause);
+      clearTimeout(quietRecheck);
       wake?.();
+      if (enforceSignedIn.handler === onEnforceSignedIn) enforceSignedIn.handler = undefined;
       if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
       unregisterRefresh();
       removeVisibilityRefresh();
@@ -428,6 +481,7 @@ function useProvideAuth(signinRoute: string = '') {
     // user: QResult<Person>;
     // userAccount: QResult<UserAccount>;
   }): AuthenticationResponse => {
+    sessionGeneration.current++;
     //update the hook state, so a rerender is triggered with the updated auth values
     setAuthState(auth);
 
@@ -715,6 +769,7 @@ function useProvideAuth(signinRoute: string = '') {
    * a RequireAuth page that checks `userAccount` — a render loop.
    */
   const undoSignin = async () => {
+    sessionGeneration.current++;
     setAuthState(null);
     setUser(null);
     setUserAccount(null);
@@ -745,14 +800,18 @@ function useProvideAuth(signinRoute: string = '') {
    * failed, an empty or `retry` answer, a rate limit) the session and its tokens are kept.
    */
   const checkSession = async (): Promise<SessionCheck> => {
+    const generation = sessionGeneration.current;
     let response;
+    let failed = false;
     try {
       response = await callValidateToken();
     } catch (err) {
       console.warn('@_linked/auth: could not check the session', err);
-      return { outcome: 'unanswered' };
+      failed = true;
     }
-    if (isUnanswered(response)) {
+    // the user signed in or out while this was under way: its answer is about an older session
+    if (sessionGeneration.current !== generation) return { outcome: 'superseded' };
+    if (failed || isUnanswered(response) || (!response.error && !response.auth)) {
       return { outcome: 'unanswered', retryAfter: response?.retryAfter };
     }
     if (response.error) {
@@ -799,6 +858,7 @@ function useProvideAuth(signinRoute: string = '') {
       return false;
     }
     if (response.error || !response.accessToken) {
+      refusedRefreshes.current++;
       await undoSignin();
       return false;
     }

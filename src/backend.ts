@@ -2926,39 +2926,50 @@ export default class AuthBackendProvider extends BackendProvider {
       };
     }
 
-    const account = await this.loadAccountForSession(rotation.accountId);
-    if (!account) {
-      // the account is gone; nothing may be refreshed for it any more
-      await revokeSession(rotation.sessionId);
+    // From here the refresh token is rotated. If anything fails, its successor never reaches the
+    // client, and retrying with the old one after the grace window reads as token reuse: answer
+    // a definite error (no `action: 'retry'`), so the client signs out instead of retrying.
+    try {
+      const account = await this.loadAccountForSession(rotation.accountId);
+      if (!account) {
+        // the account is gone; nothing may be refreshed for it any more
+        await revokeSession(rotation.sessionId);
+        clearAuthCookies(request, response);
+        return {
+          error: 'Invalid refresh token',
+        };
+      }
+      const person = await this.loadUserForSession(account);
+
+      const authentication = await Auth.buildAuthSession(this, person, account);
+      const accessToken = await createAccessToken(
+        authentication,
+        undefined,
+        rotation.sessionId
+      );
+      const linkedAuth = Auth.setAuthentication(request, {
+        ...authentication,
+        sid: rotation.sessionId,
+      });
+
+      return deliverTokens(
+        request,
+        response,
+        {
+          auth: linkedAuth,
+          accessToken,
+          refreshToken: rotation.refreshToken,
+          ...refreshTokenExpiryFields(rotation.refreshTokenExpiresAt),
+        },
+        { refreshTokenExpiresAt: rotation.refreshTokenExpiresAt }
+      );
+    } catch (err) {
+      console.error('@_linked/auth: session refresh failed after rotating the token', err);
       clearAuthCookies(request, response);
       return {
-        error: 'Invalid refresh token',
+        error: 'Token decoding error',
       };
     }
-    const person = await this.loadUserForSession(account);
-
-    const authentication = await Auth.buildAuthSession(this, person, account);
-    const accessToken = await createAccessToken(
-      authentication,
-      undefined,
-      rotation.sessionId
-    );
-    const linkedAuth = Auth.setAuthentication(request, {
-      ...authentication,
-      sid: rotation.sessionId,
-    });
-
-    return deliverTokens(
-      request,
-      response,
-      {
-        auth: linkedAuth,
-        accessToken,
-        refreshToken: rotation.refreshToken,
-        ...refreshTokenExpiryFields(rotation.refreshTokenExpiresAt),
-      },
-      { refreshTokenExpiresAt: rotation.refreshTokenExpiresAt }
-    );
   }
 
   /** The account a refresh token was issued to, with the fields a sign-in provides. */

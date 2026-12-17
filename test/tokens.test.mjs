@@ -661,3 +661,24 @@ test('validateToken answers a server-side failure with action "retry", a refused
   assert.ok(refused.error);
   assert.equal(refused.action, undefined);
 });
+
+// Once the refresh token is rotated, a failure must not answer "retry": the successor never
+// reached the client, and retrying with the spent token after the grace window reads as reuse.
+test('validateToken answers a failure after the token was rotated without action "retry"', async () => {
+  const { refreshToken } = await signin();
+  class FailsAfterRotation extends TestProvider {
+    async loadUserForSession() {
+      throw new Error('profile store unavailable');
+    }
+  }
+  const error = mock.method(console, 'error', () => {});
+  try {
+    const failed = await serving(new FailsAfterRotation(null, fakeLincdServer), requestWith()).validateToken(
+      refreshToken
+    );
+    assert.ok(failed.error);
+    assert.equal(failed.action, undefined, 'a definite answer: the client signs out');
+  } finally {
+    error.mock.restore();
+  }
+});

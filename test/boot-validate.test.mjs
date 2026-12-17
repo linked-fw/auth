@@ -27,19 +27,37 @@ const token = () => {
   const now = Math.floor(Date.now() / 1000);
   return `${enc({ alg: 'HS256' })}.${enc({ iat: now, exp: now + 900, jti: ++issued })}.sig`;
 };
-const auth = () => ({
-  user: { id: 'https://id.test/ada', givenName: 'Ada' },
-  userAccount: { id: 'https://app.test/account/ada' },
+const auth = (who = 'ada') => ({
+  user: { id: `https://id.test/${who}`, givenName: who },
+  userAccount: { id: `https://app.test/account/${who}` },
 });
+let signouts = 0;
+/** Delay (ms) before a validateToken answer is sent. */
+let answerDelay = 0;
 const server = http.createServer((req, res) => {
-  req.on('data', () => {});
+  let body = '';
+  req.on('data', (c) => (body += c));
   req.on('end', () => {
     const send = (obj) =>
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
-    if (req.url.endsWith('/signinWithPassword')) return send({ auth: auth(), accessToken: token(), refreshToken: 'r1' });
+    if (req.url.endsWith('/signinWithPassword')) {
+      const who = body.includes('bob@') ? 'bob' : 'ada';
+      return send({ auth: auth(who), accessToken: token(), refreshToken: `r-${who}` });
+    }
+    if (req.url.endsWith('/signout')) {
+      signouts++;
+      return send(true);
+    }
+    // a protected call made without a session: the server asks the client to sign in
+    if (req.url.endsWith('/protected')) return send({ __action: 'ENFORCE_SIGNIN' });
     if (!req.url.endsWith('/validateToken')) return send(null);
     validateCalls.push(Date.now());
     const mode = answers.length ? answers.shift() : fallback;
+    if (answerDelay) return void setTimeout(() => answer(mode, send, req), answerDelay);
+    answer(mode, send, req);
+  });
+});
+function answer(mode, send, req) {
     switch (mode) {
       case 'ok':
         return send({ auth: auth(), accessToken: token(), refreshToken: 'r2' });
@@ -51,13 +69,18 @@ const server = http.createServer((req, res) => {
         return send({ error: 'Token decoding error', action: 'retry' });
       case 'rate':
         return send({ error: 'Too many attempts.', action: 'rate_limited', retryAfter: 1 });
+      case 'rate-long':
+        return send({ error: 'Too many attempts.', action: 'rate_limited', retryAfter: 60 });
+      case 'rate-garbled':
+        return send({ error: 'Too many attempts.', action: 'rate_limited', retryAfter: 'soon' });
+      case 'no-auth':
+        return send({});
       case 'drop':
         return req.socket.destroy();
       default:
         throw new Error(`unknown mode ${mode}`);
     }
-  });
-});
+}
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 process.env.NODE_ENV = 'test';
 process.env.SITE_ROOT = `http://127.0.0.1:${server.address().port}`;
@@ -70,6 +93,8 @@ const libDir = new URL('../lib/esm/', import.meta.url);
 const { ProvideAuth, useAuth } = await import(new URL('hooks/useAuth.js', libDir));
 const client = await import(new URL('utils/authClient.js', libDir));
 const tokens = await import(new URL('utils/token.js', libDir));
+const { Server } = await import('@_linked/server-utils/utils/Server');
+const { packageName } = await import(new URL('package.js', libDir));
 
 /** Native token storage, so the page-load check runs and removals are visible. */
 const stored = new Map();
@@ -111,6 +136,8 @@ afterEach(async () => {
   fallback = 'ok';
   validateCalls.length = 0;
   stored.clear();
+  signouts = 0;
+  answerDelay = 0;
 });
 
 /** Wait (outside act) until `check()` holds, flushing React updates as they arrive. */
@@ -209,4 +236,98 @@ test('running app: a refused refresh still signs out (control)', async () => {
   });
   assert.equal(current.user, null);
   assert.equal(stored.has('refreshToken'), false);
+});
+
+test('page load: a long retryAfter ends the check at once, keeping the tokens', async () => {
+  storedSession();
+  answers = ['rate-long'];
+  const started = Date.now();
+  await mount();
+  await until(() => current.validating === false);
+  assert.ok(Date.now() - started < 2000, 'not held on the loading screen for retryAfter');
+  assert.equal(validateCalls.length, 1);
+  assert.equal(stored.get('refreshToken'), 'r1', 'tokens kept');
+});
+
+test('page load: a garbled retryAfter still pauses between attempts', async () => {
+  storedSession();
+  answers = ['rate-garbled'];
+  await mount();
+  await until(signedIn);
+  assert.ok(validateCalls[1] - validateCalls[0] >= 450, 'the default pause, not back-to-back');
+});
+
+test('page load: an answer with neither auth nor error is no answer, not a crash', async () => {
+  storedSession();
+  answers = ['no-auth'];
+  await mount();
+  await until(signedIn);
+  assert.ok(validateCalls.length >= 2);
+});
+
+for (const late of ['refused', 'ok']) {
+  test(`a re-check answered (${late}) after the user signed in does not touch the new session`, async () => {
+    storedSession();
+    answers = ['rate-long'];
+    await mount();
+    await until(() => current.validating === false);
+    // back online: the re-check goes out with the old token and its answer comes late
+    answers = [late];
+    answerDelay = 400;
+    await act(async () => {
+      window.dispatchEvent(new window.Event('online'));
+    });
+    await until(() => validateCalls.length >= 2);
+    answerDelay = 0;
+    await act(async () => {
+      await current.signinWithPassword('bob@example.test', 'pw');
+    });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 700)));
+    assert.equal(current.user?.id, 'https://id.test/bob', 'still bob');
+    assert.equal(stored.get('refreshToken'), 'r-bob', "bob's token kept");
+  });
+}
+
+test('control: a re-check answered before any sign-in still applies', async () => {
+  storedSession();
+  answers = ['rate-long'];
+  await mount();
+  await until(() => current.validating === false);
+  answers = ['ok'];
+  await act(async () => {
+    window.dispatchEvent(new window.Event('online'));
+  });
+  await until(signedIn);
+});
+
+for (const mode of ['retry', 'rate']) {
+  test(`a protected call that needs a sign-in keeps the session when the refresh gets ${mode}`, async () => {
+    await mount();
+    await act(async () => {
+      await current.signinWithPassword('ada@example.test', 'pw');
+    });
+    answers = [mode];
+    await act(async () => {
+      await Server.call(packageName, 'protected').catch(() => {});
+    });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 300)));
+    assert.equal(signouts, 0, 'no sign-out (it would revoke the session)');
+    assert.ok(signedIn());
+  });
+}
+
+test('control: a protected call whose refresh is refused signs out once', async () => {
+  // earlier mounts in this file must not have left handlers that sign out again
+  await mount();
+  await act(async () => {
+    await current.signinWithPassword('ada@example.test', 'pw');
+  });
+  answers = ['refused'];
+  await act(async () => {
+    await Server.call(packageName, 'protected').catch(() => {});
+  });
+  await until(() => signouts > 0);
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 200)));
+  assert.equal(signouts, 1);
+  assert.equal(current.user, null);
 });
