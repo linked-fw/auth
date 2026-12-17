@@ -323,3 +323,43 @@ test('RT2-6 control: the refresh answered before the new sign-in', async () => {
   assert.equal(stored.get('refreshToken'), 'r-bob');
 });
 
+
+// Once the access token has expired, three refreshes in a row that the server answers without a
+// session (a server that keeps failing) sign out. Two such answers and then a session keep it.
+for (const [label, sequence, signedIn] of [
+  ['three unanswered refreshes sign out', ['retry', 'empty', 'retry'], false],
+  ['control: two unanswered, then an answer, keep the session', ['retry', 'empty', 'ok'], true],
+]) {
+  test(`expired token: ${label}`, async () => {
+    await mount('a', 'root');
+    await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
+    client.scheduleRefreshAt(Date.now() - 1000);
+    answers = [...sequence];
+    const results = [];
+    for (let i = 0; i < sequence.length; i++) {
+      await act(async () => { results.push(await client.refreshAccessToken()); });
+    }
+    await sleep(50);
+    assert.deepEqual(results, signedIn ? [false, false, true] : [false, false, false]);
+    assert.equal(who('a'), signedIn ? 'https://id.test/ada' : null);
+    assert.equal(client.isSignedOut(), !signedIn);
+    assert.equal(signouts, signedIn ? 0 : 1);
+  });
+}
+test('unexpired token: three unanswered refreshes keep the session', async () => {
+  await mount('a', 'root');
+  await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
+  answers = ['retry', 'retry', 'retry'];
+  for (let i = 0; i < 3; i++) await act(async () => { await client.refreshAccessToken(); });
+  assert.equal(who('a'), 'https://id.test/ada');
+  assert.equal(signouts, 0);
+});
+test('expired token: three refreshes that fail to reach the server keep the session (offline)', async () => {
+  await mount('a', 'root');
+  await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
+  client.scheduleRefreshAt(Date.now() - 1000);
+  fallback = 'drop';
+  for (let i = 0; i < 3; i++) await act(async () => { await client.refreshAccessToken(); });
+  assert.equal(who('a'), 'https://id.test/ada');
+  assert.equal(signouts, 0);
+});

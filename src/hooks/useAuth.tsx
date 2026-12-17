@@ -93,9 +93,20 @@ type SessionCheck =
 const enforceSignedIn = sharedState('@_linked/auth', 'enforceSignedIn', () => ({
   registered: false,
   handler: undefined as (() => void) | undefined,
-  /** Bumped when the server refuses a refresh (not when it gives no answer). */
-  refusedRefreshes: 0,
 }));
+
+/**
+ * What a refresh learned: `refused` ends the session; `unanswered` keeps it (no answer, or the
+ * session changed while the refresh was under way).
+ */
+type RefreshOutcome = 'ok' | 'refused' | 'unanswered';
+
+/**
+ * Refreshes in a row the server answered without a session (`action: 'retry'`, an empty answer)
+ * after which, once the access token has expired, the user is signed out: a server that keeps
+ * failing must not leave a signed-in screen whose every call fails.
+ */
+const MAX_UNANSWERED_REFRESHES = 3;
 
 /**
  * A `validateToken` answer that says nothing about the session: none at all (a server error),
@@ -320,6 +331,8 @@ function useProvideAuth(signinRoute: string = '') {
   const session = useRef<{ known: boolean; current?: AuthenticationResponse }>({
     known: false,
   });
+  // the outcome of the last refresh, and the refreshes in a row the server answered without one
+  const refreshes = useRef<{ last?: RefreshOutcome; unanswered: number }>({ unanswered: 0 });
   useQueryContext('user', user, SchemaPerson);
   useQueryContext('userAccount', userAccount, UserAccount);
 
@@ -351,9 +364,9 @@ function useProvideAuth(signinRoute: string = '') {
     // token that expired while the tab slept. Try one refresh, and sign out only when the server
     // refused the session: a refresh without an answer keeps it, as every refresh does.
     const onEnforceSignedIn = () => {
-      const refusedBefore = enforceSignedIn.refusedRefreshes;
       refreshAccessToken().then((ok) => {
-        if (!ok && enforceSignedIn.refusedRefreshes !== refusedBefore) signout();
+        // (a refresh that gave up after too many unanswered ones has signed out already)
+        if (!ok && refreshes.current.last === 'refused' && !isSignedOut()) signout();
       });
     };
     enforceSignedIn.handler = onEnforceSignedIn;
@@ -369,7 +382,11 @@ function useProvideAuth(signinRoute: string = '') {
 
     // Keep the session alive: refresh shortly before the access token expires (single flight),
     // again when the tab wakes up with a stale token, and once after a 401 (with one retry).
-    const unregisterRefresh = setRefreshHandler(refreshSession);
+    const unregisterRefresh = setRefreshHandler(async () => {
+      refreshes.current.last = undefined;
+      refreshes.current.last = await refreshSession();
+      return refreshes.current.last === 'ok';
+    });
     installServerCallRetry();
     const removeVisibilityRefresh = installVisibilityRefresh();
 
@@ -479,6 +496,7 @@ function useProvideAuth(signinRoute: string = '') {
   /** Show a session, or none. A confirmed or ended session ends any check still under way. */
   const showSession = (next: AuthenticationResponse | undefined) => {
     session.current = { known: true, current: next };
+    refreshes.current.unanswered = 0;
     setAuthState(next ? next.auth : null);
     setUser((previous) => (next ? keepIfUnchanged(previous, next.auth.user) : null));
     setUserAccount((previous) =>
@@ -898,38 +916,46 @@ function useProvideAuth(signinRoute: string = '') {
   };
 
   /**
-   * The refresh the scheduler, the focus handler and the 401 retry run (single flight, see
-   * utils/authClient). A network error keeps the session: the next attempt may succeed.
+   * The refresh the scheduler, the focus handler, the 401 retry and `ENFORCE_SIGNIN` run (single
+   * flight, see utils/authClient). Only a refusal ends the session; without an answer it is kept,
+   * unless the access token has expired and the server answered MAX_UNANSWERED_REFRESHES in a row
+   * without a session.
    */
-  const refreshSession = async (): Promise<boolean> => {
+  const refreshSession = async (): Promise<RefreshOutcome> => {
     // after a sign-out only an explicit sign-in starts a session again
-    if (isSignedOut()) return false;
+    if (isSignedOut()) return 'unanswered';
     const generation = getSessionGeneration();
     let response;
     let sent: string | undefined;
     try {
       ({ response, sent } = await callValidateToken(true));
     } catch (err) {
+      // the request failed (offline, the server unreachable): the next attempt may succeed
       console.warn('@_linked/auth: could not refresh the session', err);
-      return false;
+      return 'unanswered';
     }
     // the user signed in or out while this was under way: its answer is about an older session.
     // A call that asked for this refresh was made for that older session: it must not be resent
     // as whoever is signed in now.
-    if (!isCurrent(generation)) return false;
+    if (!isCurrent(generation)) return 'unanswered';
     if (isUnanswered(response) || (!response.error && !response.accessToken)) {
-      // no answer (a server failure, a rate limit): keep the session, the next attempt may succeed
-      return false;
+      if (response?.action === 'rate_limited') return 'unanswered';
+      const expiresAt = getAccessTokenExpiresAt();
+      const expired = expiresAt !== undefined && Date.now() >= expiresAt;
+      if (++refreshes.current.unanswered >= MAX_UNANSWERED_REFRESHES && expired) {
+        signout().catch((err) => console.warn('@_linked/auth: could not sign out', err));
+        return 'refused';
+      }
+      return 'unanswered';
     }
-    if (response.error || !response.accessToken) {
-      enforceSignedIn.refusedRefreshes++;
+    if (response.error) {
       await undoSignin();
-      return false;
+      return 'refused';
     }
     continueSession(response, sent);
     // the answer named another user (e.g. another tab signed in): a call that asked for this
     // refresh was made for the earlier one and must not be resent as them
-    return isCurrent(generation);
+    return isCurrent(generation) ? 'ok' : 'unanswered';
   };
 
   /**
