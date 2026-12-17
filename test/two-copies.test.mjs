@@ -146,7 +146,7 @@ describe('a second copy of auth shares its state', () => {
     try {
       const remove = a.installVisibilityRefresh();
       b.installVisibilityRefresh();
-      assert.deepEqual(added.sort(), ['focus', 'visibilitychange']);
+      assert.deepEqual(added.sort(), ['focus', 'online', 'visibilitychange']);
       remove();
       assert.deepEqual(added, []);
     } finally {

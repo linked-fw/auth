@@ -22,10 +22,10 @@ let answers = [];
 let fallback = 'ok';
 const validateCalls = [];
 let issued = 0;
-const token = () => {
+const token = (lifetime = 900) => {
   const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
-  return `${enc({ alg: 'HS256' })}.${enc({ iat: now, exp: now + 900, jti: ++issued })}.sig`;
+  return `${enc({ alg: 'HS256' })}.${enc({ iat: now - 1000, exp: now + lifetime, jti: ++issued })}.sig`;
 };
 const auth = (who = 'ada') => ({
   user: { id: `https://id.test/${who}`, givenName: who },
@@ -152,6 +152,9 @@ async function until(check, timeoutMs = 15000) {
 }
 const signedIn = () => current?.user?.id === 'https://id.test/ada';
 const storedSession = () => stored.set('accessToken', token()).set('refreshToken', 'r1');
+/** A stored session whose access token has expired: the page waking up refreshes it. */
+const expiredSession = () => stored.set('accessToken', token(-5)).set('refreshToken', 'r1');
+const online = () => act(async () => { window.dispatchEvent(new window.Event('online')); });
 
 for (const mode of ['drop', 'empty', 'retry']) {
   test(`page load: a ${mode} answer keeps the session and the check retries until it is confirmed`, async () => {
@@ -190,22 +193,32 @@ test('page load: a refused session signs out at once and forgets the tokens (con
   assert.equal(validateCalls.length, 1, 'no retry after a definite answer');
 });
 
-test('page load: when every attempt fails the check ends signed out but keeps the tokens, and coming back online recovers', async () => {
+test('page load: when every attempt fails the check asks three times, then ends signed out but keeps the tokens', async () => {
   storedSession();
   fallback = 'empty';
   await mount();
   await until(() => current.validating === false, 20000);
-  const attempts = validateCalls.length;
-  assert.ok(attempts >= 2 && attempts <= 8, `bounded retries (${attempts})`);
+  assert.equal(validateCalls.length, 3, 'one check and two retries');
+  assert.ok(validateCalls[1] - validateCalls[0] >= 900, 'the first pause');
+  assert.ok(validateCalls[2] - validateCalls[1] >= 2900, 'the second pause');
   assert.equal(current.user ?? null, null);
   assert.equal(stored.get('refreshToken'), 'r1', 'tokens survive an unanswered check');
   // no endless loop once it gave up
   await act(async () => new Promise((resolve) => setTimeout(resolve, 600)));
-  assert.equal(validateCalls.length, attempts);
+  assert.equal(validateCalls.length, 3);
+});
+
+test('after the check gave up, coming back online with an expired token signs in', async () => {
+  expiredSession();
+  answers = ['rate-long'];
+  fallback = 'empty';
+  await mount();
+  await until(() => current.validating === false);
+  // the scheduled refresh of the expired token gets no answer either
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 1200)));
+  assert.equal(current.user ?? null, null);
   fallback = 'ok';
-  await act(async () => {
-    window.dispatchEvent(new window.Event('online'));
-  });
+  await online();
   await until(signedIn);
 });
 
@@ -254,7 +267,7 @@ test('page load: a garbled retryAfter still pauses between attempts', async () =
   answers = ['rate-garbled'];
   await mount();
   await until(signedIn);
-  assert.ok(validateCalls[1] - validateCalls[0] >= 450, 'the default pause, not back-to-back');
+  assert.ok(validateCalls[1] - validateCalls[0] >= 900, 'the default pause, not back-to-back');
 });
 
 test('page load: an answer with neither auth nor error is no answer, not a crash', async () => {
@@ -267,16 +280,14 @@ test('page load: an answer with neither auth nor error is no answer, not a crash
 
 for (const late of ['refused', 'ok']) {
   test(`a re-check answered (${late}) after the user signed in does not touch the new session`, async () => {
-    storedSession();
+    expiredSession();
     answers = ['rate-long'];
     await mount();
     await until(() => current.validating === false);
-    // back online: the re-check goes out with the old token and its answer comes late
+    // back online: the refresh goes out with the old token and its answer comes late
     answers = [late];
     answerDelay = 400;
-    await act(async () => {
-      window.dispatchEvent(new window.Event('online'));
-    });
+    await online();
     await until(() => validateCalls.length >= 2);
     answerDelay = 0;
     await act(async () => {
@@ -289,14 +300,12 @@ for (const late of ['refused', 'ok']) {
 }
 
 test('control: a re-check answered before any sign-in still applies', async () => {
-  storedSession();
+  expiredSession();
   answers = ['rate-long'];
   await mount();
   await until(() => current.validating === false);
   answers = ['ok'];
-  await act(async () => {
-    window.dispatchEvent(new window.Event('online'));
-  });
+  await online();
   await until(signedIn);
 });
 

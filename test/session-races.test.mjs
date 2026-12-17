@@ -210,6 +210,8 @@ for (const [label, doSignout] of [['attack', true], ['control (no sign-out)', fa
         assert.equal(who(), null);
       }
       fallback = 'ok';
+      // the access token expired meanwhile: coming back online refreshes it
+      client.scheduleRefreshAt(Date.now() - 1000);
       await act(async () => { window.dispatchEvent(new window.Event('online')); });
       await sleep(400);
       if (doSignout) {

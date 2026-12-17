@@ -2,8 +2,8 @@
  * The client side of keeping a session alive (browser and native; no React).
  *
  * - **Scheduler**: refreshes the access token REFRESH_LEAD_MS (60 s) before its `exp` — or half
- *   way through its lifetime when it lives less than two minutes — and again
- *   when the page becomes visible or focused with a token that is (nearly) expired — timers are
+ *   way through its lifetime when it lives less than two minutes — and again when the page
+ *   becomes visible, focused or online with a token that is (nearly) expired — timers are
  *   throttled or frozen in background tabs and while a laptop sleeps.
  * - **Single flight**: every caller that needs a refresh at the same moment (scheduler, focus,
  *   several failing calls) shares ONE in-flight refresh.
@@ -240,14 +240,14 @@ export function accessTokenNeedsRefresh(nowMs: number = Date.now()): boolean {
   return expiresAtMs !== undefined && nowMs >= expiresAtMs - client.currentLeadMs;
 }
 
-/** Called on visibilitychange / focus: refresh if the token expired while the tab slept. */
+/** Called on visibilitychange / focus / online: refresh if the token expired meanwhile. */
 export function refreshIfStale(nowMs: number = Date.now()): Promise<boolean> | undefined {
   if (!accessTokenNeedsRefresh(nowMs)) return undefined;
   return refreshAccessToken();
 }
 
 /**
- * Refresh when the page comes back (visible / focused) with a stale token. Idempotent; returns
+ * Refresh when the page comes back (visible, focused or online) with a stale token. Idempotent; returns
  * a function that removes the listeners.
  */
 export function installVisibilityRefresh(): () => void {
@@ -264,10 +264,12 @@ export function installVisibilityRefresh(): () => void {
   const onFocus = () => refreshIfStale();
   document.addEventListener('visibilitychange', onVisible);
   window.addEventListener('focus', onFocus);
+  window.addEventListener('online', onFocus);
   client.listenersInstalled = true;
   return () => {
     document.removeEventListener('visibilitychange', onVisible);
     window.removeEventListener('focus', onFocus);
+    window.removeEventListener('online', onFocus);
     client.listenersInstalled = false;
   };
 }

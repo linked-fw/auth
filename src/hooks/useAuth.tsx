@@ -60,15 +60,13 @@ import { useNavigate } from 'react-router-dom';
 
 export const ENFORCE_SIGNED_IN = 'ENFORCE_SIGNIN';
 
-/** Pauses between session checks at page load that got no answer (then it stops validating). */
-const LOAD_CHECK_RETRY_MS = [500, 1000, 2000, 4000];
 /**
- * The longest pause the page-load check waits on its loading screen. A server asking for longer
- * (`retryAfter`) ends the check at once, keeping the tokens; one quiet check follows that pause.
+ * Pauses between session checks at page load that got no answer, at least `retryAfter`. Then
+ * it stops validating and keeps the tokens. (The transport already retries a failed request.)
  */
-const MAX_LOAD_CHECK_PAUSE_MS = 4000;
-/** The longest wait before that quiet check. */
-const MAX_QUIET_RECHECK_MS = 5 * 60_000;
+const LOAD_CHECK_PAUSES_MS = [1000, 3000];
+/** The longest pause on the loading screen: a server asking for longer ends the check at once. */
+const MAX_LOAD_CHECK_PAUSE_MS = 3000;
 
 /** `retryAfter` (seconds) in milliseconds: 0 when absent or not a usable number. */
 function retryAfterMs(value: unknown): number {
@@ -404,62 +402,25 @@ function useProvideAuth(signinRoute: string = '') {
     }
 
     // The check at page load signs out only when the server refuses the session. Without an
-    // answer (offline, a server failure, a rate limit) it keeps the tokens, stays `validating`
-    // and asks again: after a short pause (at least `retryAfter`), or as soon as the browser is
-    // back online. After the last pause, or when the server asks for a longer one, it stops
-    // validating, still keeping the tokens: coming back online, a quiet check after `retryAfter`,
-    // or the next page load checks again, unless the user signed in or out in the meantime.
+    // answer (offline, a server failure, a rate limit) it keeps the tokens and asks again after
+    // each pause, then stops validating; the page waking up or coming back online, or the next
+    // page load, checks again.
     let stopped = false;
-    let wake: (() => void) | undefined;
     let pause: ReturnType<typeof setTimeout> | undefined;
-    let quietRecheck: ReturnType<typeof setTimeout> | undefined;
-    let checking = false;
-    /** The session generation when the check gave up, while a re-check may still run. */
-    let gaveUpAt: number | undefined;
-    const waitFor = (ms: number) =>
-      new Promise<void>((resolve) => {
-        wake = resolve;
-        pause = setTimeout(resolve, ms);
-      });
-    const recheck = () => {
-      if (stopped || checking || gaveUpAt !== getSessionGeneration()) return;
-      checkAtLoad();
-    };
-    const onOnline = () => {
-      if (wake) wake();
-      else recheck();
-    };
     const checkAtLoad = async () => {
-      checking = true;
-      gaveUpAt = undefined;
-      clearTimeout(quietRecheck);
-      try {
-        await retryUntilAnswered();
-      } finally {
-        checking = false;
-      }
-    };
-    const retryUntilAnswered = async () => {
       const generation = getSessionGeneration();
       for (let attempt = 0; ; attempt++) {
         const check = await checkSession();
         if (stopped || check.outcome !== 'unanswered') return;
         const wanted = retryAfterMs(check.retryAfter);
-        if (attempt >= LOAD_CHECK_RETRY_MS.length || wanted > MAX_LOAD_CHECK_PAUSE_MS) {
-          gaveUpAt = generation;
-          if (wanted > 0) {
-            quietRecheck = setTimeout(recheck, Math.min(wanted, MAX_QUIET_RECHECK_MS));
-          }
-          return;
-        }
-        await waitFor(Math.max(LOAD_CHECK_RETRY_MS[attempt], wanted));
-        clearTimeout(pause);
-        wake = undefined;
-        // stopped, or the user signed in or out meanwhile: this check has nothing left to do
-        if (stopped || getSessionGeneration() !== generation) return;
+        if (attempt >= LOAD_CHECK_PAUSES_MS.length || wanted > MAX_LOAD_CHECK_PAUSE_MS) return;
+        await new Promise((resolve) => {
+          pause = setTimeout(resolve, Math.max(LOAD_CHECK_PAUSES_MS[attempt], wanted));
+        });
+        // the user signed in or out meanwhile: this check has nothing left to do
+        if (stopped || !isCurrent(generation)) return;
       }
     };
-    if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
 
     const init = async () => {
       if (isNativeTokenStorage()) {
@@ -484,10 +445,7 @@ function useProvideAuth(signinRoute: string = '') {
     return () => {
       stopped = true;
       clearTimeout(pause);
-      clearTimeout(quietRecheck);
-      wake?.();
       if (enforceSignedIn.handler === onEnforceSignedIn) enforceSignedIn.handler = undefined;
-      if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
       unregisterRefresh();
       removeVisibilityRefresh();
     };
