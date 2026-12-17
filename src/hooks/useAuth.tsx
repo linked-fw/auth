@@ -328,12 +328,23 @@ function useProvideAuth(signinRoute: string = '') {
   //in useEffect, if userData state empty and/or if token changes
   // we execute 1 function, which executes all the queries to get the user and userAccount data
   // (many packages can defined such queries, so we need to execute them all)
-  const [auth, setAuthState] = useState<AuthSession>(defaultAuth);
+  // A provider mounting after the runtime signed in, refreshed or signed out starts from that
+  // session, not from the page's server render (its children render before its effects run).
+  // Never on the server: the runtime there is shared by every request and its session unset.
+  const startFromRuntime = typeof window !== 'undefined' && isRuntimeSessionKnown();
+  if (startFromRuntime) {
+    const known = runtimeSession.current?.auth;
+    account = known?.userAccount ?? null;
+    person = known?.user ?? null;
+  }
+  const [auth, setAuthState] = useState<AuthSession>(
+    startFromRuntime ? (runtimeSession.current?.auth ?? null) : defaultAuth
+  );
   const [user, setUser] = useState(person); //{id:...}
   const [userAccount, setUserAccount] = useState(account);
   //if no default auth is set, then validating = true
   const [validating, setValidating] = useState<boolean>(
-    defaultAuth ? false : true
+    startFromRuntime || defaultAuth ? false : true
   );
   useQueryContext('user', user, SchemaPerson);
   useQueryContext('userAccount', userAccount, UserAccount);
@@ -478,10 +489,14 @@ function useProvideAuth(signinRoute: string = '') {
     if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
 
     const init = async () => {
-      if (isNativeTokenStorage()) {
-        // native: the stored access token is sent as the Authorization header
+      if (isNativeTokenStorage() && !isRuntimeSessionKnown()) {
+        // native: the stored access token is sent as the Authorization header, unless the
+        // runtime took or ended a session while it was read (its header is newer)
+        const generation = getSessionGeneration();
         const token = await getAuthToken(ACCESS_TOKEN);
-        if (token) setAccessToken(token);
+        if (token && !stopped && !isRuntimeSessionKnown() && getSessionGeneration() === generation) {
+          setAccessToken(token);
+        }
       }
       if (isRuntimeSessionKnown()) {
         // another provider already confirmed or ended the session: this one shows it (above)
@@ -791,7 +806,9 @@ function useProvideAuth(signinRoute: string = '') {
   const signout = async () => {
     // a check or refresh still under way must not sign the user back in
     bumpSessionGeneration();
-    // reset the authentication instance, in every provider
+    // drop the Authorization header and the scheduled refresh at once, then show signed out in
+    // every provider (a provider mounting now shows no user)
+    resetAuthClient();
     publishSession(undefined);
 
     // native clients pass their refresh token; browsers send the httpOnly cookie, which the
@@ -800,9 +817,6 @@ function useProvideAuth(signinRoute: string = '') {
       ? await getAuthToken(REFRESH_TOKEN)
       : undefined;
 
-    resetAuthClient();
-    // still signed out (the reset forgot that): a provider mounting now shows no user
-    setRuntimeSession(undefined);
     // Capacitor Preferences is asynchronous. Do not reload until both values
     // are gone, otherwise iOS can restore the refresh token on the next mount.
     await Promise.all([
