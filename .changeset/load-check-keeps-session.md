@@ -15,4 +15,6 @@ Only a refused session signs the user out now; a server that cannot answer keeps
 - An answer that arrives after the user signed in or out is ignored, and a rotated refresh token
   is always kept. Every mounted `ProvideAuth` shows the same session, and unmounting one no
   longer leaves the others without their refresh and `ENFORCE_SIGNIN` handlers.
+- After a sign-out nothing signs the user back in until they sign in again: checks and refreshes
+  still under way, or started by a call made meanwhile, are dropped.
 - A failing lookup of the refresh token's expiry no longer fails a valid access token.

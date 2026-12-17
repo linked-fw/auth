@@ -79,6 +79,11 @@ const client = sharedState('@_linked/auth', 'authClient', () => ({
   session: undefined as unknown,
   /** Whether `session` was set since the last reset (signed out counts: it is then undefined). */
   sessionKnown: false,
+  /**
+   * Set by a sign-out until the next explicit sign-in: no check or refresh may sign the user
+   * back in meanwhile (a sign-out is a stop, whatever is still under way).
+   */
+  signedOut: false,
   inFlight: undefined as Promise<boolean> | undefined,
   lastRefreshAtMs: 0,
   accessToken: undefined as string | undefined,
@@ -135,6 +140,16 @@ export function setRuntimeSession(session: unknown): void {
  */
 export function isRuntimeSessionKnown(): boolean {
   return client.sessionKnown === true;
+}
+
+/** Mark the runtime signed out until the next explicit sign-in (see `client.signedOut`). */
+export function setSignedOut(signedOut: boolean): void {
+  client.signedOut = signedOut;
+}
+
+/** Whether the user signed out and has not signed in since. */
+export function isSignedOut(): boolean {
+  return client.signedOut === true;
 }
 
 /** Record a session change: a sign-in or a sign-out. */
@@ -422,6 +437,7 @@ export function installServerCallRetry(): boolean {
 export function resetAuthClient() {
   client.session = undefined;
   client.sessionKnown = false;
+  client.signedOut = false;
   setAccessToken(null);
   clearScheduledRefresh();
   client.accessToken = undefined;
