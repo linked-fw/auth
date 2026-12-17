@@ -75,8 +75,6 @@ async function mount(name, el, ctx) {
     roots[name].render(React.createElement(AppContext.Provider, { value: ctx }, React.createElement(ProvideAuth, null, React.createElement(Probe, { name }))));
   });
 }
-// server-utils 2.1+ asks the auth handler before a request goes out with changed headers
-const proxyCanRefuse = await (await import('./proxyCanRefuse.mjs')).proxyCanRefuse();
 const sleep = (ms) => act(async () => new Promise((r) => setTimeout(r, ms)));
 afterEach(async () => {
   for (const name of Object.keys(roots)) { await act(async () => roots[name].unmount()); delete roots[name]; }
@@ -101,74 +99,6 @@ for (const [label, refreshUser] of [['attack: refresh returns bob', 'bob'], ['co
     assert.equal(whoamiCalls[0], 'ada');
     if (refreshUser === 'ada') assert.equal(result?.sub, 'ada');
     else assert.ok(!whoamiCalls.slice(1).some((s) => s && s !== 'ada'), `ada's call was resent as ${JSON.stringify(whoamiCalls)}`);
-  });
-}
-
-// RT10-1f: the same through withAuthRetry (fallback path).
-for (const [label, refreshUser] of [['attack: refresh returns bob', 'bob'], ['control: refresh returns ada', 'ada']]) {
-  test(`RT10-1f withAuthRetry ${label}`, async () => {
-    await mount('a', 'root', { requestObject: {} });
-    await act(async () => { await current.a.signinWithPassword('ada@x', 'pw'); });
-    await sleep(20);
-    serverUser = refreshUser;
-    const sent = [];
-    const fetchFn = async (url, init) => { sent.push(subOf(init.headers.Authorization || '')); return { status: sent.length === 1 ? 401 : 200 }; };
-    await act(async () => {
-      await client.withAuthRetry(fetchFn)('/call/app/x', { headers: { Authorization: `Bearer ${client.getCurrentAccessToken()}` } });
-    });
-    console.log(`RT10-1f ${label}:`, JSON.stringify(sent));
-    assert.equal(sent[0], 'ada');
-    if (refreshUser === 'ada') assert.deepEqual(sent, ['ada', 'ada']);
-    else assert.ok(!sent.slice(1).some((s) => s !== 'ada'), `retried as ${JSON.stringify(sent)}`);
-  });
-}
-
-// RT10-2 (fallback path, unit level): a call sent with no Authorization header (web after a
-// server-rendered load: the httpOnly cookie authenticates) gets a 401 after another call's
-// same-user refresh set client.accessToken. dd5f392 retried with the new token; f687a19's
-// sameSubject(undefined, token) is false -> the 401 goes to the caller.
-// Control: the same call sent WITH ada's header -> retried (sameSubject true).
-for (const [label, withHeader] of [['attack: cookie-authenticated call (no header)', false], ['control: call with ada\'s header', true]]) {
-  test(`RT10-2 ${label}`, async () => {
-    let first = true;
-    if (withHeader) client.setAccessToken(token('ada'));
-    const init = { headers: withHeader ? { Authorization: `Bearer ${client.getCurrentAccessToken()}` } : {} };
-    const sent = [];
-    const fetchFn = async (url, i) => {
-      sent.push(i.headers.Authorization ? subOf(i.headers.Authorization) : 'cookie');
-      if (first) { first = false; client.setAccessToken(token('ada')); return { status: 401 }; } // concurrent same-user refresh
-      return { status: 200 };
-    };
-    const res = await client.withAuthRetry(fetchFn)('/call/app/x', init);
-    console.log(`RT10-2 ${label}:`, JSON.stringify({ sent, status: res.status }));
-    assert.equal(res.status, 200, `same-user call not retried: ${JSON.stringify(sent)}`);
-  });
-}
-
-// RT10-3 (fallback, unit): header variants of the same user after a same-user refresh.
-for (const [label, mk] of [
-  ['opaque (non-JWT) tokens', () => 'opaque-' + (++jti)],
-  ['lower-case "bearer"', null],
-  ['Headers object', null],
-  ['control: plain JWT', () => token('ada')],
-]) {
-  test(`RT10-3 ${label}`, async () => {
-    const t0 = mk ? mk() : token('ada');
-    client.setAccessToken(t0);
-    let init;
-    if (label.startsWith('lower')) init = { headers: { Authorization: `bearer ${t0}` } };
-    else if (label.startsWith('Headers')) init = { headers: new Headers({ Authorization: `Bearer ${t0}` }) };
-    else init = { headers: { Authorization: `Bearer ${t0}` } };
-    let first = true;
-    const sent = [];
-    const fetchFn = async (url, i) => {
-      sent.push(i.headers instanceof Headers ? i.headers.get('Authorization') : i.headers.Authorization);
-      if (first) { first = false; client.setAccessToken(mk ? mk() : token('ada')); return { status: 401 }; }
-      return { status: 200 };
-    };
-    const res = await client.withAuthRetry(fetchFn)('/call/app/x', init);
-    console.log(`RT10-3 ${label}:`, JSON.stringify({ n: sent.length, status: res.status }));
-    assert.equal(res.status, 200);
   });
 }
 
@@ -228,7 +158,7 @@ test('RT10-5 control: two callers share one', async () => {
 // the refresh returns bob (shared refresh cookie now bob's) and ada's call is SENT as bob.
 // Control: the refresh returns ada -> sent as ada.
 for (const [label, refreshUser] of [['attack: refresh before sending returns bob', 'bob'], ['control: returns ada', 'ada']]) {
-  test(`RT10-6 ${label}`, { skip: label.startsWith('attack') && !proxyCanRefuse && 'needs @_linked/server-utils with allowHeaders' }, async () => {
+  test(`RT10-6 ${label}`, async () => {
     await mount('a', 'root', { requestObject: {} });
     await act(async () => { await current.a.signinWithPassword('ada@x', 'pw'); });
     await sleep(20);

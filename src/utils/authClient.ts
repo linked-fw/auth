@@ -17,7 +17,6 @@
  */
 import { Server } from '@_linked/server-utils/utils/Server';
 import { LincdServerProxy } from '@_linked/server-utils/utils/LincdServerProxy';
-import type { AuthHandler } from '@_linked/server-utils/utils/LincdServerProxy';
 import { decodeJwtPayload } from './token.js';
 import { authCookieName } from './cookieNames.js';
 import { sharedState } from '@_linked/core/utils/sharedState';
@@ -330,32 +329,36 @@ export function hasSessionHint(): boolean {
 // Retry on 401
 // ---------------------------------------------------------------------------------------------
 
-type FetchLike = (url: string, init: RequestInit, retries?: number) => Promise<Response>;
-
 /*
- * @_linked/server-utils 1.8 calls an `AuthHandler` (registered with
- * `LincdServerProxy.setAuthHandler`) around every HTTP `Server.call` / `customPost`: before the
- * request, and after a 401 — resolving true resends the call once with the then-current default
- * headers. `installServerCallRetry` registers one. With an older server-utils (an app that
- * resolves another copy) it falls back to wrapping `LincdServerProxy.prototype.fetchWithRetry`.
+ * `installServerCallRetry` registers an `AuthHandler` with `LincdServerProxy.setAuthHandler`:
+ * server-utils calls it around every HTTP `Server.call` / `customPost`, before the request and
+ * after a 401 (resolving true resends the call once with the then-current default headers), and
+ * asks `allowHeaders` before a request goes out, or out again, with changed headers.
  *
- * On the hook path the proxy rebuilds the retried request from the default headers, so the
- * `Authorization` default must always match the session: `setAccessToken(null)` removes it
- * (sign-out, failed refresh), and a refresh always sets the new token.
+ * The proxy rebuilds the retried request from the default headers, so the `Authorization`
+ * default must always match the session: `setAccessToken(null)` removes it (sign-out, failed
+ * refresh), and a refresh always sets the new token.
  */
 
-function isAuthCall(url: string): boolean {
+/** The method an RPC URL of this package calls, or undefined for any other URL. */
+function authMethodOf(url: string): string | undefined {
+  let path = url;
   try {
-    return new URL(url, 'http://local').pathname.startsWith(AUTH_CALL_PATH);
+    path = new URL(url, 'http://local').pathname;
   } catch {
-    return url.includes(AUTH_CALL_PATH);
+    // not a URL: match the string as given
   }
+  return path.startsWith(AUTH_CALL_PATH) ? path.slice(path.lastIndexOf('/') + 1) : undefined;
+}
+
+function isAuthCall(url: string): boolean {
+  return authMethodOf(url) !== undefined;
 }
 
 // Calls that start or check a session rather than act within one: a session change while they
 // are on their way does not make them someone else's (a sign-in after a reset still signs in;
 // their answers are matched to the session where they land).
-const SESSION_STARTING_CALLS = new Set([
+export const SESSION_STARTING_CALLS: ReadonlySet<string> = new Set([
   'signinWithPassword',
   'signinWithCode',
   'signinDev',
@@ -367,29 +370,11 @@ const SESSION_STARTING_CALLS = new Set([
   'startNativeOidcSignin',
   'completeNativeOidcSignin',
   'validateToken',
-  'refreshSession',
 ]);
 
 function startsSession(url: string): boolean {
-  if (!isAuthCall(url)) return false;
-  let path: string;
-  try {
-    path = new URL(url, 'http://local').pathname;
-  } catch {
-    path = url;
-  }
-  return SESSION_STARTING_CALLS.has(path.slice(path.lastIndexOf('/') + 1));
-}
-
-function withCurrentAuthorization(init: RequestInit): RequestInit {
-  const headers: Record<string, string> = { ...((init?.headers as any) || {}) };
-  if (client.accessToken) {
-    headers.Authorization = `Bearer ${client.accessToken}`;
-  } else {
-    // web after a server-rendered load: the renewed httpOnly cookie authenticates the retry
-    delete headers.Authorization;
-  }
-  return { ...init, headers };
+  const method = authMethodOf(url);
+  return method !== undefined && SESSION_STARTING_CALLS.has(method);
 }
 
 /** Before a call: if the token is already expired, refresh first (the call would fail anyway). */
@@ -400,16 +385,6 @@ async function beforeRequest(url: string): Promise<void> {
   }
 }
 
-/** What this package keeps per server call (server-utils' per-call context). */
-type CallState = { generation?: number };
-
-/** What a call gets that was not sent because the session changed since it was made. */
-function notSentResponse(): any {
-  return typeof Response === 'function'
-    ? new Response(null, { status: 401, statusText: 'Session changed' })
-    : { ok: false, status: 401, statusText: 'Session changed' };
-}
-
 /** After a 401: refresh once; true means "retry with the new token". */
 async function onUnauthorized(url: string): Promise<boolean> {
   if (isAuthCall(url) || !client.refreshHandler) return false;
@@ -418,97 +393,23 @@ async function onUnauthorized(url: string): Promise<boolean> {
 }
 
 /**
- * Wrap a fetch function with the refresh rules: refresh before sending with an expired token,
- * and after a 401 refresh once and retry once. The retry's response is returned as is — a second
- * 401 goes to the caller, so this cannot loop.
- */
-export function withAuthRetry(fetchFn: FetchLike): FetchLike {
-  return async function (this: any, url: string, init: RequestInit, ...rest: any[]) {
-    const generation = getSessionGeneration();
-    await beforeRequest(url);
-    // the refresh before sending ended the session or changed the user: do not send it as them
-    if (!startsSession(url) && getSessionGeneration() !== generation) return notSentResponse();
-    const sentInit = withCurrentAuthIfChanged(init);
-    const first = await fetchFn.call(this, url, sentInit, ...rest);
-    if (first?.status !== 401 || isAuthCall(url)) return first;
-    // The user signed in or out meanwhile: the call was made for the earlier session and must not
-    // be resent as whoever is signed in now.
-    if (getSessionGeneration() !== generation) return first;
-    // Another call refreshed while this one was under way: just retry with the new token.
-    const tokenChanged =
-      client.accessToken !== undefined &&
-      (sentInit?.headers as any)?.Authorization !== `Bearer ${client.accessToken}`;
-    // ...but only as the same user: a token for someone else means the session changed
-    if (tokenChanged && otherSubject((sentInit?.headers as any)?.Authorization, client.accessToken)) {
-      return first;
-    }
-    if (!tokenChanged && !(await onUnauthorized(url))) return first;
-    // the refresh ended the session or came back for another user: not as them either
-    if (getSessionGeneration() !== generation) return first;
-    return fetchFn.call(this, url, withCurrentAuthorization(init), ...rest);
-  };
-}
-
-/**
- * Whether the token in an Authorization header and `token` are known to be issued to different
- * subjects. Unknown (no header, an opaque token) is not "different": the session generation
- * covers those cases.
- */
-function otherSubject(authorization: unknown, token: string | undefined): boolean {
-  if (typeof authorization !== 'string' || !token) return false;
-  const sent = decodeJwtPayload(authorization.replace(/^Bearer /i, ''))?.sub;
-  const current = decodeJwtPayload(token)?.sub;
-  return sent !== undefined && current !== undefined && sent !== current;
-}
-
-/** Use the newest token if the call was prepared with an older one (it refreshed meanwhile). */
-function withCurrentAuthIfChanged(init: RequestInit): RequestInit {
-  const sent = (init?.headers as any)?.Authorization;
-  if (sent && client.accessToken && sent !== `Bearer ${client.accessToken}`) {
-    return withCurrentAuthorization(init);
-  }
-  return init;
-}
-
-/**
- * Make `Server.call` refresh and retry once on 401. Idempotent.
- *
- * Uses `LincdServerProxy.setAuthHandler` (server-utils 1.8+); with an older copy it falls back to
- * wrapping `LincdServerProxy.prototype.fetchWithRetry` (server-utils 1.4–1.7). With neither,
- * calls are not retried — the scheduler still refreshes ahead of expiry — and a warning is logged.
- * Returns false in that case.
+ * Make `Server.call` refresh before sending with an expired token, and refresh and retry once on
+ * a 401. A request goes out, or out again, only within the session it was made in: never as
+ * another user, nor without the session after a sign-out. Idempotent.
  */
 export function installServerCallRetry(): boolean {
   if (client.retryInstalled) return true;
-  const proxyClass: any = LincdServerProxy;
-  if (typeof proxyClass?.setAuthHandler === 'function') {
-    const handler: AuthHandler = {
-      beforeRequest: (url, _init, call) => {
-        // the session this call is made in (before any refresh this request may trigger)
-        if (call && call.generation === undefined) call.generation = getSessionGeneration();
-        return beforeRequest(url);
-      },
-      onUnauthorized: (url) => onUnauthorized(url),
-      // a request goes out (or out again) only within the session it was made in: never as
-      // another user, nor without the session after a sign-out
-      allowHeaders: (url, call) =>
-        startsSession(url) || call.generation === getSessionGeneration(),
-    };
-    proxyClass.setAuthHandler(handler);
-    client.retryInstalled = true;
-    return true;
-  }
-  const proto = proxyClass?.prototype;
-  if (proto && typeof proto.fetchWithRetry === 'function') {
-    proto.fetchWithRetry = withAuthRetry(proto.fetchWithRetry);
-    client.retryInstalled = true;
-    return true;
-  }
-  console.warn(
-    '@_linked/auth: this @_linked/server-utils has no hook for retrying calls after a refresh; ' +
-      'a call made with an expired token fails once before the session is refreshed.'
-  );
-  return false;
+  LincdServerProxy.setAuthHandler({
+    beforeRequest: (url, _init, call) => {
+      // the session this call is made in (before any refresh this request may trigger)
+      if (call && call.generation === undefined) call.generation = getSessionGeneration();
+      return beforeRequest(url);
+    },
+    onUnauthorized: (url) => onUnauthorized(url),
+    allowHeaders: (url, call) => startsSession(url) || call.generation === getSessionGeneration(),
+  });
+  client.retryInstalled = true;
+  return true;
 }
 
 /**

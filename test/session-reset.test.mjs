@@ -96,8 +96,6 @@ async function mount(name, el, ctx, strict = false) {
     React.createElement(ProvideAuth, null, React.createElement(Probe, { name })));
   await act(async () => { roots[name].render(strict ? React.createElement(React.StrictMode, null, t) : t); });
 }
-// server-utils 2.1+ asks the auth handler before a request goes out with changed headers
-const proxyCanRefuse = await (await import('./proxyCanRefuse.mjs')).proxyCanRefuse();
 const sleep = (ms) => act(async () => new Promise((r) => setTimeout(r, ms)));
 afterEach(async () => {
   for (const name of Object.keys(roots)) { await act(async () => roots[name].unmount()); delete roots[name]; }
@@ -120,7 +118,7 @@ for (const [label, between] of [
   ['control: nobody signs in', 'none'],
   ['control: ada signs out (server call fails, no reload)', 'signout'],
 ]) {
-  test(`RT9-1 ${label}`, { skip: between === 'bob' && !proxyCanRefuse && 'needs @_linked/server-utils with allowHeaders' }, async () => {
+  test(`RT9-1 ${label}`, async () => {
     await mount('a', 'root', { requestObject: {} });
     await act(async () => { await current.a.signinWithPassword('ada@x', 'pw'); });
     await sleep(20);
@@ -137,23 +135,6 @@ for (const [label, between] of [
     assert.equal(whoamiCalls[0], 'ada');
     if (between === 'none') assert.equal(result?.sub, 'ada');
     else assert.ok(!whoamiCalls.slice(1).some((s) => s && s !== 'ada'), `ada's call ran as ${JSON.stringify(whoamiCalls)}`);
-  });
-}
-
-// RT9-1f: the fallback path (server-utils without setAuthHandler): withAuthRetry's tokenChanged.
-for (const [label, next] of [['attack: the token changed to another user', 'bob'], ['control: the token rotated for the same user', 'ada']]) {
-  test(`RT9-1f ${label}`, async () => {
-    client.setAccessToken(token('ada'));
-    const sent = [];
-    const fetchFn = async (url, init) => {
-      sent.push(subOf(init.headers.Authorization || ''));
-      if (sent.length === 1) { client.setAccessToken(token(next)); return { status: 401 }; }
-      return { status: 200 };
-    };
-    const wrapped = client.withAuthRetry(fetchFn);
-    await wrapped('/call/app/x', { headers: { Authorization: `Bearer ${client.getCurrentAccessToken()}` } });
-    console.log(`RT9-1f ${label}:`, JSON.stringify(sent));
-    assert.ok(!sent.slice(1).some((s) => s !== 'ada'), `retried as ${JSON.stringify(sent)}`);
   });
 }
 

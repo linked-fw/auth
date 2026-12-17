@@ -71,8 +71,7 @@ const libDir = new URL('../lib/esm/', import.meta.url);
 const { ProvideAuth, useAuth } = await import(new URL('hooks/useAuth.js', libDir));
 const client = await import(new URL('utils/authClient.js', libDir));
 actionKey = LincdServerProxy.RESPONSE_ACTION_KEY;
-const proxyCanRefuse = await (await import('./proxyCanRefuse.mjs')).proxyCanRefuse();
-console.log('lib under test:', libDir.href, 'server-utils allowHeaders:', proxyCanRefuse);
+
 after(() => server.close());
 
 const current = {};
@@ -119,7 +118,7 @@ for (const [label, refreshUser] of [['attack: refresh names bob', 'bob'], ['cont
 // RT11-1b: the same with the expiry the server rendered already passed: beforeRequest refreshes
 // before the FIRST send, the refresh names bob, and ada's call goes out as bob.
 for (const [label, refreshUser] of [['attack: refresh names bob', 'bob'], ['control: refresh names ada', 'ada']]) {
-  test(`RT11-1b SSR session, expired, refresh before send: ${label}`, { skip: label.startsWith('attack') && !proxyCanRefuse && 'needs @_linked/server-utils with allowHeaders' }, async () => {
+  test(`RT11-1b SSR session, expired, refresh before send: ${label}`, async () => {
     const now = Math.floor(Date.now() / 1000);
     await mount('a', 'root', ssrAda({ exp: now - 5, iat: now - 905 }));
     serverUser = refreshUser;
@@ -131,27 +130,12 @@ for (const [label, refreshUser] of [['attack: refresh names bob', 'bob'], ['cont
   });
 }
 
-// RT11-1f: RT11-1 through the withAuthRetry fallback (server-utils < 1.8).
-for (const [label, refreshUser] of [['attack: refresh names bob', 'bob'], ['control: refresh names ada', 'ada']]) {
-  test(`RT11-1f withAuthRetry SSR session: ${label}`, async () => {
-    await mount('a', 'root', ssrAda());
-    serverUser = refreshUser;
-    const sent = [];
-    const fetchFn = async (url, init) => { sent.push(subOf(init.headers.Authorization)); return { status: sent.length === 1 ? 401 : 200 }; };
-    let res;
-    await act(async () => { res = await client.withAuthRetry(fetchFn)('/call/app/x', { headers: {} }); });
-    console.log(`RT11-1f ${label}:`, JSON.stringify({ sent, status: res.status }));
-    if (refreshUser === 'ada') assert.deepEqual(sent, ['none', 'ada']);
-    else assert.ok(!sent.includes('bob'), `resent as ${JSON.stringify(sent)}`);
-  });
-}
-
 // RT11-2: SSR cookie session (no header). A call made with the rendered expiry passed waits for
 // the refresh; the user signs out meanwhile. The header was never set, so made == current and
 // allowHeaders is not asked: the call goes out after the sign-out (in a browser with the cookie
 // the refresh renewed). The fallback refuses it. Control: no sign-out -> sent once as ada.
 for (const [label, signOut] of [['attack: sign-out during the refresh', true], ['control: no sign-out', false]]) {
-  test(`RT11-2 SSR session, sign-out while the call waits for its refresh: ${label}`, { skip: label.startsWith('attack') && !proxyCanRefuse && 'needs @_linked/server-utils with allowHeaders' }, async () => {
+  test(`RT11-2 SSR session, sign-out while the call waits for its refresh: ${label}`, async () => {
     const now = Math.floor(Date.now() / 1000);
     await mount('a', 'root', ssrAda({ exp: now - 5, iat: now - 905 }));
     validateDelay = 80;
@@ -167,24 +151,6 @@ for (const [label, signOut] of [['attack: sign-out during the refresh', true], [
     else assert.deepEqual(whoamiCalls, [], `ada's call went out after she signed out: ${JSON.stringify(whoamiCalls)}`);
   });
 }
-for (const [label, signOut] of [['fallback attack: sign-out during the refresh', true], ['fallback control', false]]) {
-  test(`RT11-2f ${label}`, async () => {
-    const now = Math.floor(Date.now() / 1000);
-    await mount('a', 'root', ssrAda({ exp: now - 5, iat: now - 905 }));
-    validateDelay = 80;
-    const sent = [];
-    const fetchFn = async (url, init) => { sent.push(subOf(init.headers.Authorization)); return { status: 200 }; };
-    let res;
-    await act(async () => {
-      const p = client.withAuthRetry(fetchFn)('/call/app/x', { headers: {} });
-      if (signOut) { await new Promise((r) => setTimeout(r, 20)); current.a.signout(); }
-      res = await p;
-    });
-    console.log(`RT11-2f ${label}:`, JSON.stringify({ sent, status: res.status, statusText: res.statusText }));
-    if (signOut) assert.deepEqual(sent, []); else assert.equal(sent.length, 1);
-  });
-}
-
 // RT11-3: same-user explicit re-sign-in while a call's 401 is in flight. The resend is refused
 // ("Session changed"); the user must stay signed in, no extra refresh/sign-out/loop.
 // Control: no re-sign-in -> resent as ada.
