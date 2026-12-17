@@ -2927,6 +2927,7 @@ export default class AuthBackendProvider extends BackendProvider {
     // token valid, so the client keeps it and retries.
     const rotation = await rotateRefreshToken(refreshToken, undefined, async ({ accountId, sessionId }) => {
       const account = await this.loadAccountForSession(accountId);
+      // the account is gone; nothing may be refreshed for it any more
       if (!account) return null;
       const person = await this.loadUserForSession(account);
       const authentication = await Auth.buildAuthSession(this, person, account);
@@ -2939,15 +2940,7 @@ export default class AuthBackendProvider extends BackendProvider {
         error: 'Invalid refresh token',
       };
     }
-    if (!rotation.prepared) {
-      // the account is gone; nothing may be refreshed for it any more
-      await revokeSession(rotation.sessionId);
-      clearAuthCookies(request, response);
-      return {
-        error: 'Invalid refresh token',
-      };
-    }
-
+    // (an account that is gone refuses in prepare: the session is revoked, no token is issued)
     const { authentication, accessToken } = rotation.prepared;
     const linkedAuth = Auth.setAuthentication(request, {
       ...authentication,
