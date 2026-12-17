@@ -29,6 +29,7 @@ import {
   bumpSessionGeneration,
   getRuntimeSession,
   setRuntimeSession,
+  isRuntimeSessionKnown,
 } from '../utils/authClient.js';
 import type { RefreshTokenExpiry } from '../utils/token.js';
 import {
@@ -341,7 +342,10 @@ function useProvideAuth(signinRoute: string = '') {
 
   useEffect(() => {
     //if the initial page request returned an auth object with updated tokens, then update state & tokens locally
-    if (requestObject?.linkedAuth) {
+    // Only for the runtime's first session: once it signed in, refreshed or signed out, the
+    // page's server-rendered tokens are out of date (a provider mounting later must not bring
+    // them back).
+    if (requestObject?.linkedAuth && !isRuntimeSessionKnown()) {
       let newAccessToken = requestObject.linkedAuth.accessToken;
       let newRefreshToken = requestObject.linkedAuth.refreshToken;
 
@@ -377,7 +381,7 @@ function useProvideAuth(signinRoute: string = '') {
       setValidating(false);
     };
     runtimeSession.listeners.add(showSession);
-    if (runtimeSession.current) showSession(runtimeSession.current);
+    if (isRuntimeSessionKnown()) showSession(runtimeSession.current);
 
     const onEnforceSignedIn = () => {
       const refusedBefore = runtimeSession.refusedRefreshes;
@@ -479,7 +483,9 @@ function useProvideAuth(signinRoute: string = '') {
         const token = await getAuthToken(ACCESS_TOKEN);
         if (token) setAccessToken(token);
       }
-      if (!auth) {
+      if (isRuntimeSessionKnown()) {
+        // another provider already confirmed or ended the session: this one shows it (above)
+      } else if (!auth) {
         // No auth from a server render (apps, or an access cookie that expired). With a session
         // to refresh, the check renews it; without one, the user is simply signed out.
         if (isNativeTokenStorage() || hasSessionHint()) {
@@ -535,7 +541,10 @@ function useProvideAuth(signinRoute: string = '') {
     }: { continuing?: boolean; storeRefreshToken?: boolean } = {}
   ): AuthenticationResponse => {
     const previousUser = runtimeSession.current?.auth?.user?.id;
-    if (!continuing || previousUser !== auth?.user?.id) bumpSessionGeneration();
+    // (the first confirmation of a session is not a change: there was no other session before)
+    if (!continuing || (previousUser !== undefined && previousUser !== auth?.user?.id)) {
+      bumpSessionGeneration();
+    }
 
     // save tokens to storage only if provided: the access cookie lives until the token's exp,
     // the refresh cookie until the expiry the server returned (see storeAuthTokens)
@@ -792,6 +801,8 @@ function useProvideAuth(signinRoute: string = '') {
       : undefined;
 
     resetAuthClient();
+    // still signed out (the reset forgot that): a provider mounting now shows no user
+    setRuntimeSession(undefined);
     // Capacitor Preferences is asynchronous. Do not reload until both values
     // are gone, otherwise iOS can restore the refresh token on the next mount.
     await Promise.all([
@@ -817,8 +828,8 @@ function useProvideAuth(signinRoute: string = '') {
    */
   const undoSignin = async () => {
     bumpSessionGeneration();
-    publishSession(undefined);
     resetAuthClient();
+    publishSession(undefined);
     removeAuthToken(ACCESS_TOKEN);
     removeAuthToken(REFRESH_TOKEN);
   };
@@ -920,8 +931,9 @@ function useProvideAuth(signinRoute: string = '') {
       return false;
     }
     // the user signed in or out while this was under way: its answer is about an older session.
-    // With a session now, a caller may retry with its token.
-    if (getSessionGeneration() !== generation) return runtimeSession.current !== undefined;
+    // A call that asked for this refresh was made for that older session: it must not be resent
+    // as whoever is signed in now.
+    if (getSessionGeneration() !== generation) return false;
     if (isUnanswered(response) || (!response.error && !response.accessToken)) {
       // no answer (a server failure, a rate limit): keep the session, the next attempt may succeed
       return false;

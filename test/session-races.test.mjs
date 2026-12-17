@@ -181,10 +181,8 @@ for (const [label, firstDelay, expectTruthy] of [
 test('RT2-2 attack: after a second provider unmounts, ENFORCE_SIGNIN reaches no provider', async () => {
   await mount('a', 'root');
   await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
-  const beforeB = validateCalls.length;
+  // B mounts into a known session: it runs no check of its own
   await mount('b', 'root2');
-  // let B's own page-load check be answered first, so the refusal below goes to A's refresh
-  await until(() => validateCalls.length > beforeB);
   await sleep(50);
   await unmount('b');
   answers = ['refused'];
@@ -344,27 +342,18 @@ test('RT2-6 control: the refresh answered before the new sign-in', async () => {
   assert.equal(stored.get('refreshToken'), 'r-bob');
 });
 
-// A provider that unmounts with its page-load check in flight: its answer is about the runtime's
-// session (one set of tokens), so a late refusal of that same session still ends it.
-test('unmounted provider: its late refusal of the same session still signs out', async () => {
-  await mount('a', 'root');
-  await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
-  const beforeB = validateCalls.length;
-  answers = [{ mode: 'refused', delay: 300 }];
-  await mount('b', 'root2');
-  await until(() => validateCalls.length > beforeB);
-  await unmount('b');
-  await sleep(500);
-  assert.equal(who('a'), null, 'the remaining provider shows the session ended');
-  assert.equal(stored.has('refreshToken'), false, 'the refused tokens are gone');
-});
-test('unmounted provider: control, the same check answered while B is mounted signs out', async () => {
-  await mount('a', 'root');
-  await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
-  const beforeB = validateCalls.length;
-  answers = ['refused'];
-  await mount('b', 'root2');
-  await until(() => validateCalls.length > beforeB);
-  await sleep(200);
-  assert.equal(stored.has('refreshToken'), false, 'a refusal answered in time ends the session');
-});
+// Two providers mount at page load and both check. B unmounts with its check in flight: its answer
+// is about the runtime's session (one set of tokens), so a late refusal still ends it.
+for (const [label, unmountB] of [['attack: B unmounted first', true], ['control: B still mounted', false]]) {
+  test(`unmounted provider: a late refusal of the same session signs out (${label})`, async () => {
+    storedSession();
+    answers = [{ mode: 'ok', delay: 100 }, { mode: 'refused', delay: 300 }];
+    await mount('a', 'root');
+    await mount('b', 'root2');
+    await until(() => validateCalls.length >= 2);
+    if (unmountB) await unmount('b');
+    await sleep(500);
+    assert.equal(who('a'), null, 'the remaining provider shows the session ended');
+    assert.equal(stored.has('refreshToken'), false, 'the refused tokens are gone');
+  });
+}

@@ -77,6 +77,8 @@ const client = sharedState('@_linked/auth', 'authClient', () => ({
   sessionGeneration: 0,
   /** The session the tokens stand for, as `ProvideAuth` last took it (opaque here). */
   session: undefined as unknown,
+  /** Whether `session` was set since the last reset (signed out counts: it is then undefined). */
+  sessionKnown: false,
   inFlight: undefined as Promise<boolean> | undefined,
   lastRefreshAtMs: 0,
   accessToken: undefined as string | undefined,
@@ -124,6 +126,15 @@ export function getRuntimeSession(): unknown {
 /** Record the session the runtime's tokens stand for. */
 export function setRuntimeSession(session: unknown): void {
   client.session = session;
+  client.sessionKnown = true;
+}
+
+/**
+ * Whether the runtime has taken a session or ended one since it started (or was reset). A
+ * provider mounting later shows that, not the session its server render began with.
+ */
+export function isRuntimeSessionKnown(): boolean {
+  return client.sessionKnown === true;
 }
 
 /** Record a session change: a sign-in or a sign-out. */
@@ -410,6 +421,7 @@ export function installServerCallRetry(): boolean {
  */
 export function resetAuthClient() {
   client.session = undefined;
+  client.sessionKnown = false;
   setAccessToken(null);
   clearScheduledRefresh();
   client.accessToken = undefined;
