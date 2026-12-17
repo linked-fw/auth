@@ -30,13 +30,14 @@ their public API; only the storage moved.
 |---|---|---|---|
 | `Auth` | `utils/auth.ts` | `userType`, `accountType`, `webIdFor`, `signinClient`, `oidcSignin` | public statics, now static getter/setter pairs |
 | `cookieNames` | `utils/cookieNames.ts` | `configured`, `fromEnv` | module `let`s behind `Auth.cookiePrefix` / `setCookiePrefix` |
-| `authClient` | `utils/authClient.ts` | `refreshHandler`, `inFlight`, `lastRefreshAtMs`, `accessToken`, `accessTokenExpiresAtMs`, `currentLeadMs`, `timer`, `listenersInstalled`, `retryInstalled` | module `let`s |
+| `authClient` | `utils/authClient.ts` | `refreshHandler`, `sessionGeneration`, `signedOut`, `inFlight`, `lastRefreshAtMs`, `accessToken`, `accessTokenExpiresAtMs`, `currentLeadMs`, `timer`, `listenersInstalled`, `retryInstalled` | module `let`s (`sessionGeneration` and `signedOut` added later, see report 028) |
 | `token` | `utils/token.ts` | `getTokenFn`, `setTokenFn`, `removeTokenFn`, `memoryAccessToken` | `_getTokenFn` etc., `memoryAccessToken` |
 | `rateLimit` | `utils/rateLimit.ts` | `store`, `overrides` | module `let`s |
 | `sessions` | `utils/sessions.ts` | `store`, `limits`, `inFlight` (Map of rotations under way) | module `let`s / `const` Map |
 | `nativeOidcSignin` | `utils/nativeOidcSignin.ts` | `openSystemBrowser` | module `let` |
 | `events` | `utils/events.ts` | `authEvents` (the `EventEmitter`) | module `const` |
 | `contexts` | `hooks/useAuth.tsx` | `AuthContext`, `AuthLoadingContext` | module-level `createContext` |
+| `enforceSignedIn` | `hooks/useAuth.tsx` | `registered`, `handler` (the mounted provider's `ENFORCE_SIGNIN` handler) | added later (report 028) |
 
 Counted as in the backlog: 13 must-share entries (its table rows, with `Auth.cookiePrefix` and the
 cookie module counted apart), 2 contexts, 1 branded error.

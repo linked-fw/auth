@@ -403,14 +403,9 @@ export type PrepareRotation<T> = (session: {
 }) => Promise<T | null>;
 
 /**
- * Validate a raw refresh token and replace it with a new one in the same session.
- * See the module comment for the reuse and grace-window rules.
- *
- * `prepare` runs once the token is known to be valid and BEFORE anything is written: put there
- * everything the answer needs that can fail (loading the account, building the session, signing
- * the access token). If it throws, the token is not replaced, so the client can retry with it
- * later, however much later. Only replacing the token comes after; a reply lost after that is
- * covered by the grace window.
+ * Validate a raw refresh token and replace it with a new one in the same session (reuse and
+ * grace-window rules: see the module comment). `prepare` runs before anything is written, so if
+ * it throws the token stays valid for a later retry.
  */
 export function rotateRefreshToken<T = undefined>(
   rawToken: string,

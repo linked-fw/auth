@@ -358,9 +358,8 @@ function useProvideAuth(signinRoute: string = '') {
   ]);
 
   useEffect(() => {
-    // A call the server refused because the request was not signed in: most often an access
-    // token that expired while the tab slept. Try one refresh, and sign out only when the server
-    // refused the session: a refresh without an answer keeps it, as every refresh does.
+    // A call refused as not signed in (often a token that expired while the tab slept): refresh
+    // once, and sign out only when the server refused that refresh.
     const onEnforceSignedIn = () => {
       refreshAccessToken().then((ok) => {
         // (a refresh that gave up after too many unanswered ones has signed out already)
@@ -401,10 +400,8 @@ function useProvideAuth(signinRoute: string = '') {
       );
     }
 
-    // The check at page load signs out only when the server refuses the session. Without an
-    // answer (offline, a server failure, a rate limit) it keeps the tokens and asks again after
-    // each pause, then stops validating; the page waking up or coming back online, or the next
-    // page load, checks again.
+    // The page-load check signs out only on a refusal; without an answer it keeps the tokens,
+    // asks again after each pause, then stops validating (the next wake-up or page load checks).
     let stopped = false;
     let pause: ReturnType<typeof setTimeout> | undefined;
     const checkAtLoad = async () => {
@@ -464,10 +461,8 @@ function useProvideAuth(signinRoute: string = '') {
   };
 
   /**
-   * Take a session the server gave: store its tokens and show it. A sign-in starts a new
-   * session, so answers to requests made before it are dropped (see `getSessionGeneration`); a
-   * check, a refresh or the server-rendered page continue the current one, unless they name
-   * another user.
+   * Take a session the server gave. A sign-in, or an answer naming another user, is a new
+   * session: requests and calls made before it are dropped (see `getSessionGeneration`).
    */
   const updateAuth = (
     {

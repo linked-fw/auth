@@ -338,26 +338,9 @@ useEffect(() => {
 }, []);
 ```
 
-`validateToken` also resolves `false` when the server could not answer (offline, a server failure,
-a rate limit). Then the session is kept: only a refused session signs the user out. The check
-`ProvideAuth` runs at page load works the same way: without an answer it keeps the tokens, stays
-`validating` and asks again after 0.5, 1, 2 and 4 seconds (longer if the server's `retryAfter`
-says so). Then it stops validating but keeps the tokens, and checks again when the browser is back
-online. A `retryAfter` longer than a few seconds ends the check at once, with one quiet re-check
-when it has passed. A failure on the server answers `validateToken` with `action: 'retry'`, a rate
-limit with `action: 'rate_limited'`.
-
-Every mounted `ProvideAuth` shows the same session. One that mounts after the user signed in,
-refreshed or signed out shows that from its first render. A sign-out is a stop: until the user
-signs in again, no check or refresh signs them back in. One limit: a server-rendered root that
-hydrates only after the session changed renders the current session, so React reports a
-hydration mismatch for it and renders it on the client.
-
-A refresh does everything that can fail (loading the account, building the session, signing the
-access token) before it replaces the refresh token. So a failed refresh leaves the token valid and
-the client's retry works whenever it comes; only a reply lost after the token was replaced relies
-on the reuse grace window (30 seconds). Revoking a session refuses its next refresh; an access
-token already issued stays valid until it expires (at most `AUTH_ACCESS_TOKEN_TTL`).
+`validateToken` also resolves `false` when the server could not answer; the session is then
+kept. Only a refused session signs the user out, and after a sign-out nothing signs the user
+back in until they sign in again. Details: docs/reports/028.
 
 ### Sign-in and reset answers
 

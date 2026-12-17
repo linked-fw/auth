@@ -2915,16 +2915,15 @@ export default class AuthBackendProvider extends BackendProvider {
   /**
    * Exchange a refresh token for a new access token (and a new refresh token).
    * The user and account are reloaded, and the app's providers can extend the session again
-   * (`initialAuthSession` / `extendAuthSession`), exactly as at sign-in.
+   * (`initialAuthSession` / `extendAuthSession`), exactly as at sign-in. A hook that throws is
+   * answered `retry` and the session is kept: to end one, revoke it (`revokeSession`).
    */
   protected async refreshSession(
     refreshToken: string
   ): Promise<AuthenticationResult> {
     const request = this.request;
     const response = this.response;
-    // Load the account, build the session and sign the access token BEFORE the refresh token is
-    // replaced: a failure there (thrown to validateToken, answered `action: 'retry'`) leaves the
-    // token valid, so the client keeps it and retries.
+    // Everything that can fail runs before the token is replaced (a throw leaves it valid).
     const rotation = await rotateRefreshToken(refreshToken, undefined, async ({ accountId, sessionId }) => {
       const account = await this.loadAccountForSession(accountId);
       // the account is gone; nothing may be refreshed for it any more

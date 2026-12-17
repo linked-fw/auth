@@ -60,16 +60,21 @@ up as a report. This report replaces it as the permanent record.
 - Refresh happens only in the `validateToken` RPC, the one path that can hand tokens back to the
   client. The middleware no longer refreshes: rotating there issues tokens nobody receives, and the
   next refresh then looks like theft.
-- A refresh looks up the hash, rejects unknown, revoked and expired tokens, creates the replacement
-  in the same session, marks the old one `revokedAt` + `replacedBy`, reloads account and person,
-  runs the `initialAuthSession`/`extendAuthSession` hooks, and returns a new access token. Expiry
-  slides: each new refresh token gets a full lifetime, within the session limits.
+- A refresh looks up the hash and rejects unknown, revoked and expired tokens. Then it does
+  everything that can fail before it touches the token (`rotateRefreshToken`'s `prepare`): it
+  reloads account and person, runs the `initialAuthSession`/`extendAuthSession` hooks and signs
+  the new access token. Only then does it create the replacement in the same session and mark the
+  old one `revokedAt` + `replacedBy`. A failure before that leaves the token valid and
+  `validateToken` answers `action: 'retry'`; an account that is gone refuses the refresh and
+  revokes the session. Expiry slides: each new refresh token gets a full lifetime, within the
+  session limits. (Report 028.)
 - **Reuse detection.** Presenting a replaced token revokes the whole session. Within a 30 s grace
   window, while the session is alive, it is treated as a concurrent tab or a lost response and gets
   a fresh refresh token in the same session. (Originally the grace answer was an access token only;
   browser testing showed a refresh response aborted by a navigation left the browser holding the
   replaced token, whose next use fell outside the window and killed the session.) Concurrent
-  refreshes in one process are serialised per token.
+  refreshes in one process are queued per token: each runs after the one before, whether that
+  one replaced the token or failed before doing so.
 - **Revocation triggers.** Sign-out revokes the current session (from the access token's `sid` or
   the refresh token). `resetPassword`, also used for a signed-in password change, revokes every
   session of the account before signing the current device in again. Removing an account deletes
@@ -121,15 +126,17 @@ refreshes on mount; an open tab keeps the access cookie fresh, so reloads during
 - The lead is 60 s, or half the token's lifetime when shorter, at least 1 s. A refresh that returns
   the same `exp` is not rescheduled, so the scheduler cannot loop.
 - `refreshAccessToken` is single-flight: concurrent callers share one request.
-- `installVisibilityRefresh` refreshes on `visibilitychange`/`focus` when the token is stale.
+- `installVisibilityRefresh` refreshes on `visibilitychange`/`focus`/`online` when the token is
+  stale.
 - `installServerCallRetry` refreshes before sending with an expired token, and on a 401 refreshes
   once and retries once. Auth's own `/call/@_linked/auth/` calls are never intercepted, and a 401
   within 10 s of a successful refresh does not trigger another. It registers through
-  `LincdServerProxy.setAuthHandler` (`@_linked/server-utils` ^1.8.0), falling back to wrapping
-  `fetchWithRetry` on older copies.
+  `LincdServerProxy.setAuthHandler` (`@_linked/server-utils` ^2.1.0), whose `allowHeaders` lets a
+  call go out, or out again, only in the session it was made in (report 028).
 - `useAuth` registers `validateToken(…, {forceRefresh: true})` as the refresh, replaces the polling
-  interval, and on `ENFORCE_SIGNIN` tries one refresh before signing out. A refresh with no answer
-  (server error) keeps the session.
+  interval, and on `ENFORCE_SIGNIN` tries one refresh before signing out. Only a refused refresh
+  signs out; one without an answer keeps the session, unless the access token has expired and
+  three in a row came back without a session (report 028).
 - A session that ends while a tab is open clears all client state (auth, user, account, token,
   header, schedule); clearing only part of it caused a redirect loop between a sign-in page and
   `RequireAuth`. `user`/`userAccount` keep object identity across a refresh when unchanged.
