@@ -662,23 +662,26 @@ test('validateToken answers a server-side failure with action "retry", a refused
   assert.equal(refused.action, undefined);
 });
 
-// Once the refresh token is rotated, a failure must not answer "retry": the successor never
-// reached the client, and retrying with the spent token after the grace window reads as reuse.
-test('validateToken answers a failure after the token was rotated without action "retry"', async () => {
+// Everything that can fail runs before the refresh token is replaced: a failure answers "retry"
+// and leaves the token as it was, so the client's retry works however late it comes.
+test('a refresh that fails while building the session answers "retry" and keeps the token valid', async () => {
   const { refreshToken } = await signin();
-  class FailsAfterRotation extends TestProvider {
+  class FailsWhileBuilding extends TestProvider {
     async loadUserForSession() {
       throw new Error('profile store unavailable');
     }
   }
   const error = mock.method(console, 'error', () => {});
   try {
-    const failed = await serving(new FailsAfterRotation(null, fakeLincdServer), requestWith()).validateToken(
+    const failed = await serving(new FailsWhileBuilding(null, fakeLincdServer), requestWith()).validateToken(
       refreshToken
     );
     assert.ok(failed.error);
-    assert.equal(failed.action, undefined, 'a definite answer: the client signs out');
+    assert.equal(failed.action, 'retry', 'no answer: the client keeps the session and retries');
   } finally {
     error.mock.restore();
   }
+  // a minute later (past the reuse grace window) the same token still refreshes
+  const later = await sessions.rotateRefreshToken(refreshToken, new Date(Date.now() + 60_000));
+  assert.equal(later.ok, true, `the token was not replaced: ${JSON.stringify(later)}`);
 });

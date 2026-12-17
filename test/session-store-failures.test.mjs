@@ -63,9 +63,7 @@ test('RT2-7 control: valid access token, store healthy: confirmed', async () => 
   assert.ok(answer.auth && answer.accessToken);
 });
 
-// RT2-8: a transient failure after rotation (one failed account read) is answered as a definite
-// refusal (and the cookies are cleared), although the same refresh token asked again within the
-// grace window would have refreshed. The client signs the user out on a store blip.
+// RT2-8: a transient failure (one failed account read) must not end the session.
 test('RT2-8 control: the same token asked again 500 ms later (the load check\'s first pause) refreshes', async () => {
   const { refreshToken } = await signin();
   accountFailsOnce = true;
@@ -73,4 +71,33 @@ test('RT2-8 control: the same token asked again 500 ms later (the load check\'s 
   await new Promise((r) => setTimeout(r, 500));
   const again = await provider().validateToken(refreshToken, { forceRefresh: true });
   assert.ok(again.accessToken && again.refreshToken, `grace-window retry: ${JSON.stringify(again)}`);
+});
+
+// A store failure while the refresh builds its answer replaces nothing: the client's retry works
+// even after the reuse grace window. A token that WAS replaced and is presented after the window
+// is still reuse.
+test('store failure during a refresh: the same token refreshes a minute later', async () => {
+  const { refreshToken } = await signin();
+  accountFailsOnce = true;
+  const failed = await provider().validateToken(refreshToken, { forceRefresh: true });
+  assert.equal(failed.action, 'retry', JSON.stringify(failed));
+  const later = await sessions.rotateRefreshToken(refreshToken, new Date(Date.now() + 60_000));
+  assert.equal(later.ok, true, JSON.stringify(later));
+});
+test('store failure during a refresh: control, a replaced token a minute later is reuse', async () => {
+  const { refreshToken } = await signin();
+  const ok = await provider().validateToken(refreshToken, { forceRefresh: true });
+  assert.ok(ok.refreshToken && ok.refreshToken !== refreshToken);
+  const later = await sessions.rotateRefreshToken(refreshToken, new Date(Date.now() + 60_000));
+  assert.deepEqual(later, { ok: false, reason: 'reused' });
+});
+test('two refreshes with one token: the first fails before replacing it, the second succeeds', async () => {
+  const { refreshToken } = await signin();
+  accountFailsOnce = true;
+  const [first, second] = await Promise.all([
+    provider().validateToken(refreshToken, { forceRefresh: true }),
+    provider().validateToken(refreshToken, { forceRefresh: true }),
+  ]);
+  assert.equal(first.action, 'retry', JSON.stringify(first));
+  assert.ok(second.accessToken && second.refreshToken, JSON.stringify(second));
 });

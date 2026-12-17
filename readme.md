@@ -341,10 +341,17 @@ useEffect(() => {
 `validateToken` also resolves `false` when the server could not answer (offline, a server failure,
 a rate limit). Then the session is kept: only a refused session signs the user out. The check
 `ProvideAuth` runs at page load works the same way: without an answer it keeps the tokens, stays
-`validating` and asks again (after a short pause, at least the server's `retryAfter`, or as soon as
-the browser is back online). After a few attempts it stops validating but still keeps the tokens,
-so coming back online or the next page load checks again. A failure on the server answers
-`validateToken` with `action: 'retry'`, a rate limit with `action: 'rate_limited'`.
+`validating` and asks again after 0.5, 1, 2 and 4 seconds (longer if the server's `retryAfter`
+says so). Then it stops validating but keeps the tokens, and checks again when the browser is back
+online. A `retryAfter` longer than a few seconds ends the check at once, with one quiet re-check
+when it has passed. A failure on the server answers `validateToken` with `action: 'retry'`, a rate
+limit with `action: 'rate_limited'`.
+
+A refresh does everything that can fail (loading the account, building the session, signing the
+access token) before it replaces the refresh token. So a failed refresh leaves the token valid and
+the client's retry works whenever it comes; only a reply lost after the token was replaced relies
+on the reuse grace window (30 seconds). Revoking a session refuses its next refresh; an access
+token already issued stays valid until it expires (at most `AUTH_ACCESS_TOKEN_TTL`).
 
 ### Sign-in and reset answers
 
