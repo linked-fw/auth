@@ -65,26 +65,17 @@ const FRESH_TOKEN_WINDOW_MS = 10 * 1000;
  * https://github.com/linked-fw/cli/blob/main/docs/architecture/shared-state-and-error-brands.md.
  */
 const client = sharedState('@_linked/auth', 'authClient', () => ({
-  /** The handler a refresh runs: the latest registered one still in `refreshHandlers`. */
   refreshHandler: undefined as RefreshHandler | undefined,
-  /** Registered refresh handlers, latest last: unregistering one restores the one before it. */
-  refreshHandlers: [] as RefreshHandler[],
   /**
-   * Bumped by every sign-in, refresh and sign-out, in any `ProvideAuth`: an answer to a session
-   * request that arrives after a change is about an older session and is dropped.
+   * Bumped by every sign-in, sign-out and change of user: an answer to a session request, or a
+   * call, made before a change is about an older session and is dropped.
    */
   sessionGeneration: 0,
-  /** The session the tokens stand for, as `ProvideAuth` last took it (opaque here). */
-  session: undefined as unknown,
-  /** Whether `session` was set since the last reset (signed out counts: it is then undefined). */
-  sessionKnown: false,
   /**
    * Set by a sign-out until the next explicit sign-in: no check or refresh may sign the user
    * back in meanwhile (a sign-out is a stop, whatever is still under way).
    */
   signedOut: false,
-  /** Called after `resetAuthClient` (ProvideAuth shows the forgotten session in every provider). */
-  resetListeners: [] as (() => void)[],
   inFlight: undefined as Promise<boolean> | undefined,
   lastRefreshAtMs: 0,
   accessToken: undefined as string | undefined,
@@ -97,25 +88,11 @@ const client = sharedState('@_linked/auth', 'authClient', () => ({
   retryInstalled: false,
 }));
 
-/**
- * Register what a refresh does. Returns a function that unregisters it, restoring the handler
- * registered before (a second `ProvideAuth` that unmounts leaves the first one working).
- * `undefined` removes every handler.
- */
+/** Register what a refresh does. Returns a function that unregisters it. */
 export function setRefreshHandler(handler: RefreshHandler | undefined): () => void {
-  // a copy of this module from an older release may have created the shared state
-  const handlers = (client.refreshHandlers ??= []);
-  if (!handler) {
-    handlers.length = 0;
-    client.refreshHandler = undefined;
-    return () => {};
-  }
-  handlers.push(handler);
   client.refreshHandler = handler;
   return () => {
-    const index = handlers.lastIndexOf(handler);
-    if (index >= 0) handlers.splice(index, 1);
-    client.refreshHandler = handlers[handlers.length - 1];
+    if (client.refreshHandler === handler) client.refreshHandler = undefined;
   };
 }
 
@@ -124,29 +101,9 @@ export function getSessionGeneration(): number {
   return client.sessionGeneration ?? 0;
 }
 
-/** The session the runtime's tokens stand for (set by `ProvideAuth`). */
-export function getRuntimeSession(): unknown {
-  return client.session;
-}
-
-/** Record the session the runtime's tokens stand for. */
-export function setRuntimeSession(session: unknown): void {
-  client.session = session;
-  client.sessionKnown = true;
-}
-
-/**
- * Whether the runtime has taken a session or ended one since it started (or was reset). A
- * provider mounting later shows that, not the session its server render began with.
- */
-export function isRuntimeSessionKnown(): boolean {
-  return client.sessionKnown === true;
-}
-
-/** Run `listener` after every `resetAuthClient` (once per listener). */
-export function onAuthClientReset(listener: () => void): void {
-  const listeners = (client.resetListeners ??= []);
-  if (!listeners.includes(listener)) listeners.push(listener);
+/** Whether nothing changed the session since `generation` was read. */
+export function isCurrent(generation: number): boolean {
+  return getSessionGeneration() === generation && !client.signedOut;
 }
 
 /** Mark the runtime signed out until the next explicit sign-in (see `client.signedOut`). */
@@ -416,11 +373,9 @@ export function installServerCallRetry(): boolean {
  * Reset all client state (sign-out, an ended session, tests): forget the token, remove the
  * `Authorization` default header, cancel the scheduled refresh. Does not uninstall the retry hook.
  */
-export function resetAuthClient(options: { silent?: boolean } = {}) {
+export function resetAuthClient() {
   // forgetting the session is a session change: answers to earlier requests are dropped
   bumpSessionGeneration();
-  client.session = undefined;
-  client.sessionKnown = false;
   client.signedOut = false;
   setAccessToken(null);
   clearScheduledRefresh();
@@ -429,6 +384,4 @@ export function resetAuthClient(options: { silent?: boolean } = {}) {
   client.inFlight = undefined;
   client.lastRefreshAtMs = 0;
   client.currentLeadMs = REFRESH_LEAD_MS;
-  // `silent`: the caller (ProvideAuth's sign-out) sets the new state and notifies itself
-  if (!options.silent) for (const listener of client.resetListeners ?? []) listener();
 }

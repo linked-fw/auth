@@ -149,56 +149,18 @@ test('RT8-1b: a failing sign-in after sign-out keeps the stop', async () => {
 });
 
 // ------------------------------------------------------------------------------------------------
-// RT8-2: resetAuthClient (exported; its doc: "sign-out, an ended session, tests") flips the
-// snapshot's `known` without notifying subscribers. The next re-render of one provider shows the
-// page's server-rendered user again (a ghost sign-in) while another provider still shows signed
-// out (tearing). 4ead913 kept the provider's state.
-// ------------------------------------------------------------------------------------------------
-for (const [label, reset] of [['attack: app calls resetAuthClient after sign-out', true], ['control: no reset', false]]) {
-  test(`RT8-2 ${label}; one provider re-renders`, async () => {
-    await mount('a', 'root', ssrAda);
-    await mount('b', 'root2', ssrAda);
-    await act(async () => { await current.a.signout(); });
-    const before = [who('a'), who('b')];
-    if (reset) client.resetAuthClient();
-    await act(async () => { bumpers.a(); });
-    const shown = [who('a'), who('b')];
-    console.log(`RT8-2 ${label}:`, JSON.stringify({ before, shown }));
-    assert.deepEqual(shown, [null, null], 'signed out stays signed out in every provider');
-  });
-}
-// RT8-2b: same with no server-rendered session (an app shell): the provider mounted after the
-// runtime knew the session never ran its check, so `checking` is still its initial true; after a
-// reset it is `validating` forever (RequireAuth shows its loading element forever).
-for (const [label, reset] of [['attack: resetAuthClient while mounted', true], ['control: no reset', false]]) {
-  test(`RT8-2b ${label}: validating does not come back`, async () => {
-    await mount('a', 'root', { requestObject: {} });
-    await act(async () => { await current.a.signinTemporary(); });
-    await mount('b', 'root2', { requestObject: {} });
-    if (reset) client.resetAuthClient();
-    await act(async () => { bumpers.b(); });
-    await act(async () => new Promise((r) => setTimeout(r, 200)));
-    const state = { b: who('b'), validating: current.b.validating };
-    console.log(`RT8-2b ${label}:`, JSON.stringify(state));
-    assert.equal(state.validating, false);
-  });
-}
-
-// ------------------------------------------------------------------------------------------------
 // RT8-3: snapshot stability. A sign-in, three refreshes and a sign-out render a bounded number of
 // times, with no "getSnapshot should be cached" / "Maximum update depth" error. The user object
 // keeps its identity across a refresh with the same content, and changes with new content.
 // ------------------------------------------------------------------------------------------------
 test('RT8-3 renders are bounded, user identity is stable, no snapshot errors', async () => {
   await mount('a', 'root', { requestObject: {} });
-  await mount('b', 'root2', { requestObject: {} });
   await act(async () => { await current.a.signinWithPassword('b@x', 'pw'); });
   const u0 = current.a.user;
-  const ub0 = current.b.user;
   const r0 = { ...renders };
   for (let i = 0; i < 3; i++) await act(async () => { await client.refreshAccessToken(); client._resetForTest?.(); });
   // the refresh throttle may coalesce; force fresh refreshes through the handler
-  const sameAfterRefresh = current.a.user === u0 && current.b.user === ub0;
+  const sameAfterRefresh = current.a.user === u0;
   const r1 = { ...renders };
   givenNameSuffix = '!';
   await act(async () => { await current.a.validateToken(); });
@@ -207,36 +169,8 @@ test('RT8-3 renders are bounded, user identity is stable, no snapshot errors', a
   const r2 = { ...renders };
   const snapErrors = errors.filter((e) => /getSnapshot|Maximum update depth|infinite/i.test(e));
   console.log('RT8-3:', JSON.stringify({ r0, r1, r2, sameAfterRefresh, changed, snapErrors, calls }));
-  assert.deepEqual({ sameAfterRefresh, changed, snapErrors, who: [who('a'), who('b')] },
-    { sameAfterRefresh: true, changed: true, snapErrors: [], who: [null, null] });
-  assert.ok(r2.a < 20 && r2.b < 20, 'bounded renders');
+  assert.deepEqual({ sameAfterRefresh, changed, snapErrors, who: who('a') },
+    { sameAfterRefresh: true, changed: true, snapErrors: [], who: null });
+  assert.ok(r2.a < 20, 'bounded renders');
 });
 
-// ------------------------------------------------------------------------------------------------
-// RT8-4: a provider mounting fresh (createRoot, not hydration) after the runtime signed out, on a
-// page server-rendered signed in: its children's first mount effects see no user (StrictMode and
-// plain). Control: the runtime still unknown, the children see the page's user.
-// ------------------------------------------------------------------------------------------------
-for (const strict of [false, true]) {
-  for (const [label, signedOut] of [['attack: runtime signed out before the mount', true], ['control: runtime unknown', false]]) {
-    test(`RT8-4 ${strict ? 'StrictMode ' : ''}${label}: first child effect`, async () => {
-      if (signedOut) {
-        await mount('a', 'root', ssrAda);
-        await act(async () => { await current.a.signout(); });
-      }
-      const seen = [];
-      function Child() {
-        const a = useAuth();
-        React.useEffect(() => { seen.push(a.user?.id ?? null); }, [a.user]);
-        return null;
-      }
-      roots.c = createRoot(document.getElementById('root2'));
-      const t = React.createElement(AppContext.Provider, { value: ssrAda },
-        React.createElement(ProvideAuth, null, React.createElement(Child)));
-      await act(async () => { roots.c.render(strict ? React.createElement(React.StrictMode, null, t) : t); });
-      console.log(`RT8-4 ${strict} ${label}:`, JSON.stringify(seen));
-      const want = signedOut ? null : 'https://id.test/ada';
-      assert.ok(seen.length > 0 && seen.every((s) => s === want), JSON.stringify(seen));
-    });
-  }
-}

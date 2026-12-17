@@ -177,79 +177,8 @@ for (const [label, refreshDelay, confirmDelay] of [
 }
 
 // ------------------------------------------------------------------------------------------------
-// RT3-2: two providers both run the page-load check. Whichever is answered first bumps the
-// runtime-wide generation; the other one's confirmation is dropped and that provider ends
-// `validating: false` with no user, although the runtime holds a valid session.
-// ------------------------------------------------------------------------------------------------
-for (const [label, two] of [
-  ['attack: two providers', true],
-  ['control: one provider', false],
-]) {
-  test(`RT3-2 ${label}: every mounted provider shows the confirmed session after the load check`, async () => {
-    storedSession();
-    delays = [200, 20]; // provider a's check slower than b's
-    await act(async () => {
-      roots.a = createRoot(document.getElementById('root'));
-      roots.a.render(
-        React.createElement(AppContext.Provider, { value: {} },
-          React.createElement(ProvideAuth, null, React.createElement(Probe, { name: 'a' })))
-      );
-      if (two) {
-        roots.b = createRoot(document.getElementById('root2'));
-        roots.b.render(
-          React.createElement(AppContext.Provider, { value: {} },
-            React.createElement(ProvideAuth, null, React.createElement(Probe, { name: 'b' })))
-        );
-      }
-    });
-    await until(() => current.a.validating === false && (!two || current.b.validating === false));
-    await sleep(400);
-    if (two) assert.equal(who('b'), 'https://id.test/ada', 'b confirmed');
-    assert.equal(who('a'), 'https://id.test/ada', 'a must not show signed out with a valid session');
-  });
-}
-
-// ------------------------------------------------------------------------------------------------
-// RT3-3: the provider whose handler is on top of the refresh stack unmounts while its refresh is
-// in flight. Another provider is still mounted and owns the runtime's tokens, but the rotated
-// answer is dropped (`mounted` false), so storage keeps the replaced refresh token.
-// ------------------------------------------------------------------------------------------------
-for (const [label, unmountMidFlight] of [
-  ['attack: top provider unmounts mid-refresh', true],
-  ['control: no unmount', false],
-]) {
-  test(`RT3-3 ${label}: the remaining provider keeps a usable refresh token`, async () => {
-    storedSession();
-    await mount('a', 'root');
-    await until(() => who('a') !== null);
-    await mount('b', 'root2');
-    await until(() => who('b') !== null);
-    calls.length = 0;
-    delays = [300];
-    await act(async () => {
-      const r = client.refreshAccessToken(); // runs b's handler (top of stack)
-      await new Promise((res) => setTimeout(res, 50));
-      if (unmountMidFlight) roots.b.unmount();
-      await r;
-    });
-    if (unmountMidFlight) delete roots.b;
-    assert.equal(live, 'r2');
-    const kept = stored.get('refreshToken');
-    let next;
-    await act(async () => {
-      next = await client.refreshAccessToken(); // a's handler now
-    });
-    assert.deepEqual(
-      { kept, reuse, next, user: who('a') },
-      { kept: 'r2', reuse: 0, next: true, user: 'https://id.test/ada' },
-      'the remaining provider keeps the rotated token and its session'
-    );
-  });
-}
-
-// ------------------------------------------------------------------------------------------------
-// RT3-4 (held?): StrictMode double effects leave exactly one entry on each handler stack, and the
-// top refresh handler and the top ENFORCE handler belong to the same provider.
+// RT3-4: StrictMode double effects leave the provider's refresh and ENFORCE_SIGNIN handlers
+// registered once, and none after unmount.
 // ------------------------------------------------------------------------------------------------
 const clientState = () => globalThis[Symbol.for('@_linked/auth:authClient')];
 const enforceState = () => globalThis[Symbol.for('@_linked/auth:enforceSignedIn')];
@@ -257,20 +186,18 @@ for (const [label, strict] of [
   ['StrictMode', true],
   ['control: plain mount', false],
 ]) {
-  test(`RT3-4 ${label}: one entry per provider on both stacks, none after unmount`, async () => {
+  test(`RT3-4 ${label}: handlers registered while mounted, none after unmount`, async () => {
     roots.s = createRoot(document.getElementById('root'));
     const tree = React.createElement(AppContext.Provider, { value: {} },
       React.createElement(ProvideAuth, null, React.createElement(Probe, { name: 's' })));
     await act(async () => {
       roots.s.render(strict ? React.createElement(React.StrictMode, null, tree) : tree);
     });
-    assert.equal(clientState().refreshHandlers.length, 1);
-    assert.equal(clientState().refreshHandler, clientState().refreshHandlers[0]);
-    assert.equal(enforceState().handlers.length, 1);
+    assert.equal(typeof clientState().refreshHandler, 'function');
+    assert.equal(typeof enforceState().handler, 'function');
     await unmount('s');
-    assert.equal(clientState().refreshHandlers.length, 0);
     assert.equal(clientState().refreshHandler, undefined);
-    assert.equal(enforceState().handlers.length, 0);
+    assert.equal(enforceState().handler, undefined);
   });
 }
 

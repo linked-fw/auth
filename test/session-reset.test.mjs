@@ -193,23 +193,6 @@ for (const [label, viaReset] of [['attack: app reset listener calls validateToke
 }
 
 // ------------------------------------------------------------------------------------------------
-// RT9-4: two providers (one StrictMode): sign-out runs every listener (reset + publish). Every
-// provider ends signed out, not validating, renders bounded, listener set stays 2 per provider
-// removed on unmount.
-// ------------------------------------------------------------------------------------------------
-test('RT9-4 two providers, one StrictMode: sign-out then sign-in', async () => {
-  await mount('a', 'root', { requestObject: { auth: auth('ada') } });
-  await mount('b', 'root2', { requestObject: { auth: auth('ada') } }, true);
-  await act(async () => { await current.a.signout(); });
-  const out1 = [who('a'), who('b'), current.a.validating, current.b.validating];
-  await act(async () => { await current.b.signinWithPassword('bob@x', 'pw'); });
-  const out2 = [who('a'), who('b')];
-  const size = globalThis[Symbol.for('@_linked/auth:runtimeSession')]?.listeners?.size;
-  console.log('RT9-4:', JSON.stringify({ out1, out2, size }));
-  assert.deepEqual({ out1, out2 }, { out1: [null, null, false, false], out2: ['https://id.test/bob', 'https://id.test/bob'] });
-});
-
-// ------------------------------------------------------------------------------------------------
 // RT9-6: a refresh in flight across sign-out + sign-in: its `finally` clears client.inFlight,
 // which by then is the NEW session's refresh, so a third caller starts a second concurrent
 // refresh. Control: no sign-out/sign-in in between -> the callers share one refresh.
@@ -240,21 +223,3 @@ for (const [label, cycle] of [['attack: old refresh settles during the new sessi
   });
 }
 
-// RT9-7: two module copies each register a reset listener: every provider gets `undefined` once
-// per copy. Control: one copy registers one.
-test('RT9-7 reset listeners per copy', async () => {
-  const st = globalThis[Symbol.for('@_linked/auth:authClient')];
-  const n0 = st.resetListeners.length;
-  await import(new URL('hooks/useAuth.js?copy=b', libDir));
-  const n1 = st.resetListeners.length;
-  await import(new URL('hooks/useAuth.js?copy=b', libDir)); // same module again: no new one
-  const n2 = st.resetListeners.length;
-  let hits = 0;
-  const rs = globalThis[Symbol.for('@_linked/auth:runtimeSession')];
-  const l = () => hits++;
-  rs.listeners.add(l);
-  client.resetAuthClient();
-  rs.listeners.delete(l);
-  console.log('RT9-7:', JSON.stringify({ n0, n1, n2, hitsPerReset: hits }));
-  assert.equal(n2, n1);
-});

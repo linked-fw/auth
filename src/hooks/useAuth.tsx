@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Server } from '@_linked/server-utils/utils/Server';
 import { packageName } from '../package.js';
 import { Authentication } from '../shapes/Authentication.js';
@@ -27,12 +27,9 @@ import {
   setRefreshHandler,
   getSessionGeneration,
   bumpSessionGeneration,
-  getRuntimeSession,
-  setRuntimeSession,
-  isRuntimeSessionKnown,
+  isCurrent,
   setSignedOut,
   isSignedOut,
-  onAuthClientReset,
 } from '../utils/authClient.js';
 import type { RefreshTokenExpiry } from '../utils/token.js';
 import {
@@ -91,38 +88,13 @@ type SessionCheck =
 
 /**
  * `ENFORCE_SIGNIN` is registered once per runtime (server-utils cannot unregister a handler) and
- * calls the latest mounted `ProvideAuth`'s handler; when that one unmounts, the one before it
- * takes over again.
+ * calls the mounted `ProvideAuth`'s handler.
  */
-/**
- * The runtime's session: the tokens are the runtime's (one store, one Authorization header), so
- * the session they stand for is too. Every mounted `ProvideAuth` mirrors it in its React state.
- */
-type SessionListener = (session: AuthenticationResponse | undefined) => void;
-const runtimeSession = sharedState('@_linked/auth', 'runtimeSession', () => ({
-  /** The current session lives in the auth client's state, so `resetAuthClient` clears it. */
-  get current() {
-    return getRuntimeSession() as AuthenticationResponse | undefined;
-  },
-  listeners: new Set<SessionListener>(),
-  /** Bumped when the server refuses a refresh (not when it gives no answer). */
-  refusedRefreshes: 0,
-}));
-
-// `resetAuthClient` forgets the session: show that in every provider too
-onAuthClientReset(() => {
-  for (const listener of runtimeSession.listeners) listener(undefined);
-});
-
-/** Set the runtime's session and show it in every mounted provider. */
-function publishSession(session: AuthenticationResponse | undefined) {
-  setRuntimeSession(session);
-  for (const listener of runtimeSession.listeners) listener(session);
-}
-
 const enforceSignedIn = sharedState('@_linked/auth', 'enforceSignedIn', () => ({
   registered: false,
-  handlers: [] as (() => void)[],
+  handler: undefined as (() => void) | undefined,
+  /** Bumped when the server refuses a refresh (not when it gives no answer). */
+  refusedRefreshes: 0,
 }));
 
 /**
@@ -336,26 +308,18 @@ function useProvideAuth(signinRoute: string = '') {
   //in useEffect, if userData state empty and/or if token changes
   // we execute 1 function, which executes all the queries to get the user and userAccount data
   // (many packages can defined such queries, so we need to execute them all)
-  // A provider mounting after the runtime signed in, refreshed or signed out starts from that
-  // session, not from the page's server render (its children render before its effects run).
-  // Never on the server: the runtime there is shared by every request and its session unset.
-  // (Known limit: a server-rendered root that hydrates only after such a change renders this
-  // session, not the server's HTML; React reports the mismatch and renders it on the client.)
-  const startFromRuntime = typeof window !== 'undefined' && isRuntimeSessionKnown();
-  if (startFromRuntime) {
-    const known = runtimeSession.current?.auth;
-    account = known?.userAccount ?? null;
-    person = known?.user ?? null;
-  }
-  const [auth, setAuthState] = useState<AuthSession>(
-    startFromRuntime ? (runtimeSession.current?.auth ?? null) : defaultAuth
-  );
+  const [auth, setAuthState] = useState<AuthSession>(defaultAuth);
   const [user, setUser] = useState(person); //{id:...}
   const [userAccount, setUserAccount] = useState(account);
   //if no default auth is set, then validating = true
   const [validating, setValidating] = useState<boolean>(
-    startFromRuntime || defaultAuth ? false : true
+    defaultAuth ? false : true
   );
+  // The session the tokens stand for, as last taken or ended here (`known`). Before that, the
+  // user the page was server-rendered for.
+  const session = useRef<{ known: boolean; current?: AuthenticationResponse }>({
+    known: false,
+  });
   useQueryContext('user', user, SchemaPerson);
   useQueryContext('userAccount', userAccount, UserAccount);
 
@@ -363,10 +327,9 @@ function useProvideAuth(signinRoute: string = '') {
 
   useEffect(() => {
     //if the initial page request returned an auth object with updated tokens, then update state & tokens locally
-    // Only for the runtime's first session: once it signed in, refreshed or signed out, the
-    // page's server-rendered tokens are out of date (a provider mounting later must not bring
-    // them back).
-    if (requestObject?.linkedAuth && !isRuntimeSessionKnown()) {
+    // Only for the page's first session: once it signed in, refreshed or signed out, the
+    // server-rendered tokens are out of date.
+    if (requestObject?.linkedAuth && !session.current.known) {
       let newAccessToken = requestObject.linkedAuth.accessToken;
       let newRefreshToken = requestObject.linkedAuth.refreshToken;
 
@@ -387,34 +350,17 @@ function useProvideAuth(signinRoute: string = '') {
     // A call the server refused because the request was not signed in: most often an access
     // token that expired while the tab slept. Try one refresh, and sign out only when the server
     // refused the session: a refresh without an answer keeps it, as every refresh does.
-    // mirror the runtime's session (another provider may sign in, refresh or sign out)
-    const showSession: SessionListener = (session) => {
-      if (session) {
-        setAuthState(session.auth);
-        setUser((previous) => keepIfUnchanged(previous, session.auth.user));
-        setUserAccount((previous) => keepIfUnchanged(previous, session.auth.userAccount));
-      } else {
-        setAuthState(null);
-        setUser(null);
-        setUserAccount(null);
-      }
-      // a confirmed or ended session ends any check still under way
-      setValidating(false);
-    };
-    runtimeSession.listeners.add(showSession);
-    if (isRuntimeSessionKnown()) showSession(runtimeSession.current);
-
     const onEnforceSignedIn = () => {
-      const refusedBefore = runtimeSession.refusedRefreshes;
+      const refusedBefore = enforceSignedIn.refusedRefreshes;
       refreshAccessToken().then((ok) => {
-        if (!ok && runtimeSession.refusedRefreshes !== refusedBefore) signout();
+        if (!ok && enforceSignedIn.refusedRefreshes !== refusedBefore) signout();
       });
     };
-    enforceSignedIn.handlers.push(onEnforceSignedIn);
+    enforceSignedIn.handler = onEnforceSignedIn;
     if (!enforceSignedIn.registered) {
       enforceSignedIn.registered = true;
       Server.registerActionHandler(ENFORCE_SIGNED_IN, ({ preventDefault }) => {
-        const handler = enforceSignedIn.handlers[enforceSignedIn.handlers.length - 1];
+        const handler = enforceSignedIn.handler;
         if (!handler) return;
         preventDefault();
         handler();
@@ -499,18 +445,14 @@ function useProvideAuth(signinRoute: string = '') {
     if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
 
     const init = async () => {
-      if (isNativeTokenStorage() && !isRuntimeSessionKnown()) {
-        // native: the stored access token is sent as the Authorization header, unless the
-        // runtime took or ended a session while it was read (its header is newer)
+      if (isNativeTokenStorage()) {
+        // native: the stored access token is sent as the Authorization header, unless a session
+        // was taken or ended while it was read (its header is newer)
         const generation = getSessionGeneration();
         const token = await getAuthToken(ACCESS_TOKEN);
-        if (token && !stopped && !isRuntimeSessionKnown() && getSessionGeneration() === generation) {
-          setAccessToken(token);
-        }
+        if (token && !stopped && isCurrent(generation)) setAccessToken(token);
       }
-      if (isRuntimeSessionKnown()) {
-        // another provider already confirmed or ended the session: this one shows it (above)
-      } else if (!auth) {
+      if (!auth) {
         // No auth from a server render (apps, or an access cookie that expired). With a session
         // to refresh, the check renews it; without one, the user is simply signed out.
         if (isNativeTokenStorage() || hasSessionHint()) {
@@ -524,23 +466,32 @@ function useProvideAuth(signinRoute: string = '') {
 
     return () => {
       stopped = true;
-      runtimeSession.listeners.delete(showSession);
       clearTimeout(pause);
       clearTimeout(quietRecheck);
       wake?.();
-      const enforceIndex = enforceSignedIn.handlers.lastIndexOf(onEnforceSignedIn);
-      if (enforceIndex >= 0) enforceSignedIn.handlers.splice(enforceIndex, 1);
+      if (enforceSignedIn.handler === onEnforceSignedIn) enforceSignedIn.handler = undefined;
       if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
       unregisterRefresh();
       removeVisibilityRefresh();
     };
   }, []);
 
+  /** Show a session, or none. A confirmed or ended session ends any check still under way. */
+  const showSession = (next: AuthenticationResponse | undefined) => {
+    session.current = { known: true, current: next };
+    setAuthState(next ? next.auth : null);
+    setUser((previous) => (next ? keepIfUnchanged(previous, next.auth.user) : null));
+    setUserAccount((previous) =>
+      next ? keepIfUnchanged(previous, next.auth.userAccount) : null
+    );
+    setValidating(false);
+  };
+
   /**
-   * Take a session the server gave: store its tokens and show it in every provider. A sign-in
-   * starts a new session, so answers to requests made before it are dropped (see
-   * `getSessionGeneration`); a check, a refresh or the server-rendered page continue the current
-   * one, unless they name another user.
+   * Take a session the server gave: store its tokens and show it. A sign-in starts a new
+   * session, so answers to requests made before it are dropped (see `getSessionGeneration`); a
+   * check, a refresh or the server-rendered page continue the current one, unless they name
+   * another user.
    */
   const updateAuth = (
     {
@@ -565,10 +516,10 @@ function useProvideAuth(signinRoute: string = '') {
       storeRefreshToken = true,
     }: { continuing?: boolean; storeRefreshToken?: boolean } = {}
   ): AuthenticationResponse => {
-    // the user this runtime is known to be signed in as; before its first sign-in, refresh or
-    // sign-out, the user the page was server-rendered for
-    const previousUser = isRuntimeSessionKnown()
-      ? runtimeSession.current?.auth?.user?.id
+    // the user signed in here; before the first sign-in, refresh or sign-out, the user the page
+    // was server-rendered for
+    const previousUser = session.current.known
+      ? session.current.current?.auth?.user?.id
       : defaultAuth?.user?.id;
     // (the first confirmation of a session is not a change: there was no other session before)
     if (!continuing || (previousUser !== undefined && previousUser !== auth?.user?.id)) {
@@ -592,15 +543,15 @@ function useProvideAuth(signinRoute: string = '') {
       setAccessToken(accessToken);
     }
 
-    const session: AuthenticationResponse = {
+    const taken: AuthenticationResponse = {
       auth: auth,
       accessToken: accessToken || '',
       refreshToken: refreshToken || '',
       ...(refreshTokenExpiresIn !== undefined ? { refreshTokenExpiresIn } : {}),
       ...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
     };
-    publishSession(session);
-    return session;
+    showSession(taken);
+    return taken;
   };
 
   const createAccount = (data: {
@@ -820,14 +771,11 @@ function useProvideAuth(signinRoute: string = '') {
   };
 
   const signout = async () => {
-    // a check or refresh still under way must not sign the user back in
-    bumpSessionGeneration();
-    // drop the Authorization header and the scheduled refresh at once, then show signed out in
-    // every provider (a provider mounting now shows no user). Until the next sign-in no check or
-    // refresh may sign the user back in, whatever is still under way.
-    resetAuthClient({ silent: true });
+    // Drop the Authorization header and the scheduled refresh at once (a session change), and
+    // until the next sign-in let no check or refresh sign the user back in.
+    resetAuthClient();
     setSignedOut(true);
-    publishSession(undefined);
+    showSession(undefined);
 
     // native clients pass their refresh token; browsers send the httpOnly cookie, which the
     // server clears along with the access cookie
@@ -859,9 +807,8 @@ function useProvideAuth(signinRoute: string = '') {
    * a RequireAuth page that checks `userAccount` — a render loop.
    */
   const undoSignin = async () => {
-    bumpSessionGeneration();
-    resetAuthClient({ silent: true });
-    publishSession(undefined);
+    resetAuthClient();
+    showSession(undefined);
     removeAuthToken(ACCESS_TOKEN);
     removeAuthToken(REFRESH_TOKEN);
   };
@@ -922,7 +869,7 @@ function useProvideAuth(signinRoute: string = '') {
     // the user signed in or out while this was under way: the answer is about an older session.
     // (An answer about the current session applies even if this provider unmounted meanwhile:
     // it may carry the rotated refresh token, and the tokens are the runtime's.)
-    if (getSessionGeneration() !== generation || isSignedOut()) return { outcome: 'superseded' };
+    if (!isCurrent(generation)) return { outcome: 'superseded' };
     if (failed || isUnanswered(response) || (!response.error && !response.auth)) {
       return { outcome: 'unanswered', retryAfter: response?.retryAfter };
     }
@@ -946,7 +893,7 @@ function useProvideAuth(signinRoute: string = '') {
     const check = await checkSession();
     if (check.outcome === 'confirmed') return check.result;
     // another request confirmed or ended the session meanwhile: answer with where it stands now
-    if (check.outcome === 'superseded') return runtimeSession.current ?? false;
+    if (check.outcome === 'superseded') return session.current.current ?? false;
     return false;
   };
 
@@ -969,20 +916,20 @@ function useProvideAuth(signinRoute: string = '') {
     // the user signed in or out while this was under way: its answer is about an older session.
     // A call that asked for this refresh was made for that older session: it must not be resent
     // as whoever is signed in now.
-    if (getSessionGeneration() !== generation || isSignedOut()) return false;
+    if (!isCurrent(generation)) return false;
     if (isUnanswered(response) || (!response.error && !response.accessToken)) {
       // no answer (a server failure, a rate limit): keep the session, the next attempt may succeed
       return false;
     }
     if (response.error || !response.accessToken) {
-      runtimeSession.refusedRefreshes++;
+      enforceSignedIn.refusedRefreshes++;
       await undoSignin();
       return false;
     }
     continueSession(response, sent);
     // the answer named another user (e.g. another tab signed in): a call that asked for this
     // refresh was made for the earlier one and must not be resent as them
-    return getSessionGeneration() === generation;
+    return isCurrent(generation);
   };
 
   /**

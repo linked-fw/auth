@@ -178,25 +178,6 @@ for (const [label, firstDelay, expectTruthy] of [
 // RT2-2: ENFORCE_SIGNIN single dispatcher: a second ProvideAuth that mounts later and unmounts
 // first clears the dispatcher (and the refresh handler) while the first provider is still mounted.
 // ------------------------------------------------------------------------------------------------
-test('RT2-2 attack: after a second provider unmounts, ENFORCE_SIGNIN reaches no provider', async () => {
-  await mount('a', 'root');
-  await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
-  // B mounts into a known session: it runs no check of its own
-  await mount('b', 'root2');
-  await sleep(50);
-  await unmount('b');
-  answers = ['refused'];
-  let data;
-  await act(async () => { data = await Server.call(packageName, 'protected').catch((e) => e); });
-  await until(() => signouts > 0).catch(() => {});
-  await sleep(200);
-  // the server said "not signed in" and refuses the session: provider A should refresh and sign out
-  assert.deepEqual(
-    { signouts, user: who('a'), data },
-    { signouts: 1, user: null, data: undefined },
-    'provider A is mounted but nothing handled ENFORCE_SIGNIN (raw action returned as data)'
-  );
-});
 test('RT2-2 control: the same flow without the second provider signs out once', async () => {
   await mount('a', 'root');
   await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
@@ -342,18 +323,3 @@ test('RT2-6 control: the refresh answered before the new sign-in', async () => {
   assert.equal(stored.get('refreshToken'), 'r-bob');
 });
 
-// Two providers mount at page load and both check. B unmounts with its check in flight: its answer
-// is about the runtime's session (one set of tokens), so a late refusal still ends it.
-for (const [label, unmountB] of [['attack: B unmounted first', true], ['control: B still mounted', false]]) {
-  test(`unmounted provider: a late refusal of the same session signs out (${label})`, async () => {
-    storedSession();
-    answers = [{ mode: 'ok', delay: 100 }, { mode: 'refused', delay: 300 }];
-    await mount('a', 'root');
-    await mount('b', 'root2');
-    await until(() => validateCalls.length >= 2);
-    if (unmountB) await unmount('b');
-    await sleep(500);
-    assert.equal(who('a'), null, 'the remaining provider shows the session ended');
-    assert.equal(stored.has('refreshToken'), false, 'the refused tokens are gone');
-  });
-}
