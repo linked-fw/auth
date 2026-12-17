@@ -821,7 +821,7 @@ function useProvideAuth(signinRoute: string = '') {
     // drop the Authorization header and the scheduled refresh at once, then show signed out in
     // every provider (a provider mounting now shows no user). Until the next sign-in no check or
     // refresh may sign the user back in, whatever is still under way.
-    resetAuthClient();
+    resetAuthClient({ silent: true });
     setSignedOut(true);
     publishSession(undefined);
 
@@ -856,7 +856,7 @@ function useProvideAuth(signinRoute: string = '') {
    */
   const undoSignin = async () => {
     bumpSessionGeneration();
-    resetAuthClient();
+    resetAuthClient({ silent: true });
     publishSession(undefined);
     removeAuthToken(ACCESS_TOKEN);
     removeAuthToken(REFRESH_TOKEN);

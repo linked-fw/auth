@@ -173,7 +173,7 @@ export function refreshAccessToken(): Promise<boolean> {
   if (client.inFlight) return client.inFlight;
   const handler = client.refreshHandler;
   if (!handler) return Promise.resolve(false);
-  client.inFlight = Promise.resolve()
+  const refresh: Promise<boolean> = Promise.resolve()
     .then(handler)
     .then(
       (ok) => {
@@ -186,9 +186,11 @@ export function refreshAccessToken(): Promise<boolean> {
       }
     )
     .finally(() => {
-      client.inFlight = undefined;
+      // a sign-out may have dropped this one and a later session started its own meanwhile
+      if (client.inFlight === refresh) client.inFlight = undefined;
     });
-  return client.inFlight;
+  client.inFlight = refresh;
+  return refresh;
 }
 
 /** The access token currently held in memory (web) or last set (native). */
@@ -384,16 +386,32 @@ async function onUnauthorized(url: string): Promise<boolean> {
 export function withAuthRetry(fetchFn: FetchLike): FetchLike {
   return async function (this: any, url: string, init: RequestInit, ...rest: any[]) {
     await beforeRequest(url);
+    const generation = getSessionGeneration();
     const sentInit = withCurrentAuthIfChanged(init);
     const first = await fetchFn.call(this, url, sentInit, ...rest);
     if (first?.status !== 401 || isAuthCall(url)) return first;
+    // The user signed in or out meanwhile: the call was made for the earlier session and must not
+    // be resent as whoever is signed in now.
+    if (getSessionGeneration() !== generation) return first;
     // Another call refreshed while this one was under way: just retry with the new token.
     const tokenChanged =
       client.accessToken !== undefined &&
       (sentInit?.headers as any)?.Authorization !== `Bearer ${client.accessToken}`;
+    // ...but only as the same user: a token for someone else means the session changed
+    if (tokenChanged && !sameSubject((sentInit?.headers as any)?.Authorization, client.accessToken)) {
+      return first;
+    }
     if (!tokenChanged && !(await onUnauthorized(url))) return first;
     return fetchFn.call(this, url, withCurrentAuthorization(init), ...rest);
   };
+}
+
+/** Whether the token in an Authorization header and `token` are issued to the same subject. */
+function sameSubject(authorization: unknown, token: string | undefined): boolean {
+  if (typeof authorization !== 'string' || !token) return false;
+  const sent = decodeJwtPayload(authorization.replace(/^Bearer /, ''))?.sub;
+  const current = decodeJwtPayload(token)?.sub;
+  return sent !== undefined && sent === current;
 }
 
 /** Use the newest token if the call was prepared with an older one (it refreshed meanwhile). */
@@ -442,7 +460,9 @@ export function installServerCallRetry(): boolean {
  * Reset all client state (sign-out, an ended session, tests): forget the token, remove the
  * `Authorization` default header, cancel the scheduled refresh. Does not uninstall the retry hook.
  */
-export function resetAuthClient() {
+export function resetAuthClient(options: { silent?: boolean } = {}) {
+  // forgetting the session is a session change: answers to earlier requests are dropped
+  bumpSessionGeneration();
   client.session = undefined;
   client.sessionKnown = false;
   client.signedOut = false;
@@ -453,5 +473,6 @@ export function resetAuthClient() {
   client.inFlight = undefined;
   client.lastRefreshAtMs = 0;
   client.currentLeadMs = REFRESH_LEAD_MS;
-  for (const listener of client.resetListeners ?? []) listener();
+  // `silent`: the caller (ProvideAuth's sign-out) sets the new state and notifies itself
+  if (!options.silent) for (const listener of client.resetListeners ?? []) listener();
 }
