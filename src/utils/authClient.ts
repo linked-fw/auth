@@ -84,6 +84,8 @@ const client = sharedState('@_linked/auth', 'authClient', () => ({
    * back in meanwhile (a sign-out is a stop, whatever is still under way).
    */
   signedOut: false,
+  /** Called after `resetAuthClient` (ProvideAuth shows the forgotten session in every provider). */
+  resetListeners: [] as (() => void)[],
   inFlight: undefined as Promise<boolean> | undefined,
   lastRefreshAtMs: 0,
   accessToken: undefined as string | undefined,
@@ -140,6 +142,12 @@ export function setRuntimeSession(session: unknown): void {
  */
 export function isRuntimeSessionKnown(): boolean {
   return client.sessionKnown === true;
+}
+
+/** Run `listener` after every `resetAuthClient` (once per listener). */
+export function onAuthClientReset(listener: () => void): void {
+  const listeners = (client.resetListeners ??= []);
+  if (!listeners.includes(listener)) listeners.push(listener);
 }
 
 /** Mark the runtime signed out until the next explicit sign-in (see `client.signedOut`). */
@@ -445,4 +453,5 @@ export function resetAuthClient() {
   client.inFlight = undefined;
   client.lastRefreshAtMs = 0;
   client.currentLeadMs = REFRESH_LEAD_MS;
+  for (const listener of client.resetListeners ?? []) listener();
 }

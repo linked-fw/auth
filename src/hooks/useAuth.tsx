@@ -1,11 +1,4 @@
-import React, {
-  createContext,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import { Server } from '@_linked/server-utils/utils/Server';
 import { packageName } from '../package.js';
 import { Authentication } from '../shapes/Authentication.js';
@@ -39,6 +32,7 @@ import {
   isRuntimeSessionKnown,
   setSignedOut,
   isSignedOut,
+  onAuthClientReset,
 } from '../utils/authClient.js';
 import type { RefreshTokenExpiry } from '../utils/token.js';
 import {
@@ -115,34 +109,10 @@ const runtimeSession = sharedState('@_linked/auth', 'runtimeSession', () => ({
   refusedRefreshes: 0,
 }));
 
-/** What a provider renders from: the runtime's session, if it took or ended one yet. */
-type RuntimeSnapshot = { known: boolean; session: AuthenticationResponse | undefined };
-const UNKNOWN: RuntimeSnapshot = { known: false, session: undefined };
-const snapshotCache = sharedState('@_linked/auth', 'runtimeSnapshot', () => ({
-  last: UNKNOWN,
-}));
-/** The same object until the session changes (as `useSyncExternalStore` requires). */
-function getRuntimeSnapshot(): RuntimeSnapshot {
-  const known = isRuntimeSessionKnown();
-  const session = known ? runtimeSession.current : undefined;
-  const last = snapshotCache.last;
-  if (last.known !== known || last.session !== session) snapshotCache.last = { known, session };
-  return snapshotCache.last;
-}
-/**
- * A server render, and the hydration of one, never know the runtime's session: they render the
- * page's own (React then re-renders a hydrated provider with the runtime's, without a mismatch).
- */
-function getServerSnapshot(): RuntimeSnapshot {
-  return UNKNOWN;
-}
-function subscribeToSession(onChange: () => void) {
-  const listener: SessionListener = () => onChange();
-  runtimeSession.listeners.add(listener);
-  return () => {
-    runtimeSession.listeners.delete(listener);
-  };
-}
+// `resetAuthClient` forgets the session: show that in every provider too
+onAuthClientReset(() => {
+  for (const listener of runtimeSession.listeners) listener(undefined);
+});
 
 /** Set the runtime's session and show it in every mounted provider. */
 function publishSession(session: AuthenticationResponse | undefined) {
@@ -366,23 +336,26 @@ function useProvideAuth(signinRoute: string = '') {
   //in useEffect, if userData state empty and/or if token changes
   // we execute 1 function, which executes all the queries to get the user and userAccount data
   // (many packages can defined such queries, so we need to execute them all)
-  // The session is the runtime's (one set of tokens): every provider renders it, from its very
-  // first render when it mounts after the runtime signed in, refreshed or signed out. Until then,
-  // and in a server render or its hydration, it renders the page's server-rendered session.
-  const runtime = useSyncExternalStore(subscribeToSession, getRuntimeSnapshot, getServerSnapshot);
-  const auth: AuthSession = runtime.known ? (runtime.session?.auth ?? null) : defaultAuth;
-  // keep the same user/userAccount objects while their content is unchanged
-  const shown = useRef({ user: person, userAccount: account });
-  const user = keepIfUnchanged(shown.current.user, runtime.known ? (auth?.user ?? null) : person);
-  const userAccount = keepIfUnchanged(
-    shown.current.userAccount,
-    runtime.known ? (auth?.userAccount ?? null) : account
+  // A provider mounting after the runtime signed in, refreshed or signed out starts from that
+  // session, not from the page's server render (its children render before its effects run).
+  // Never on the server: the runtime there is shared by every request and its session unset.
+  // (Known limit: a server-rendered root that hydrates only after such a change renders this
+  // session, not the server's HTML; React reports the mismatch and renders it on the client.)
+  const startFromRuntime = typeof window !== 'undefined' && isRuntimeSessionKnown();
+  if (startFromRuntime) {
+    const known = runtimeSession.current?.auth;
+    account = known?.userAccount ?? null;
+    person = known?.user ?? null;
+  }
+  const [auth, setAuthState] = useState<AuthSession>(
+    startFromRuntime ? (runtimeSession.current?.auth ?? null) : defaultAuth
   );
-  shown.current = { user, userAccount };
-  //if no default auth is set, then the check at page load runs (validating = true) until the
-  // runtime knows the session
-  const [checking, setValidating] = useState<boolean>(defaultAuth ? false : true);
-  const validating = runtime.known ? false : checking;
+  const [user, setUser] = useState(person); //{id:...}
+  const [userAccount, setUserAccount] = useState(account);
+  //if no default auth is set, then validating = true
+  const [validating, setValidating] = useState<boolean>(
+    startFromRuntime || defaultAuth ? false : true
+  );
   useQueryContext('user', user, SchemaPerson);
   useQueryContext('userAccount', userAccount, UserAccount);
 
@@ -414,6 +387,23 @@ function useProvideAuth(signinRoute: string = '') {
     // A call the server refused because the request was not signed in: most often an access
     // token that expired while the tab slept. Try one refresh, and sign out only when the server
     // refused the session: a refresh without an answer keeps it, as every refresh does.
+    // mirror the runtime's session (another provider may sign in, refresh or sign out)
+    const showSession: SessionListener = (session) => {
+      if (session) {
+        setAuthState(session.auth);
+        setUser((previous) => keepIfUnchanged(previous, session.auth.user));
+        setUserAccount((previous) => keepIfUnchanged(previous, session.auth.userAccount));
+      } else {
+        setAuthState(null);
+        setUser(null);
+        setUserAccount(null);
+      }
+      // a confirmed or ended session ends any check still under way
+      setValidating(false);
+    };
+    runtimeSession.listeners.add(showSession);
+    if (isRuntimeSessionKnown()) showSession(runtimeSession.current);
+
     const onEnforceSignedIn = () => {
       const refusedBefore = runtimeSession.refusedRefreshes;
       refreshAccessToken().then((ok) => {
@@ -534,6 +524,7 @@ function useProvideAuth(signinRoute: string = '') {
 
     return () => {
       stopped = true;
+      runtimeSession.listeners.delete(showSession);
       clearTimeout(pause);
       clearTimeout(quietRecheck);
       wake?.();

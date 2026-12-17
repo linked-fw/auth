@@ -50,7 +50,8 @@ const server = http.createServer((req, res) => {
     const delay = delays.length ? delays.shift() : 0;
     calls.push({ sent, force });
     let answer;
-    if (overrides.length) {
+    if (overrides.length && force) {
+      // (one-off answers are for refreshes only: a stray check must not take them)
       answer = overrides.shift();
     } else if (!force) {
       // valid access token: confirm and echo the presented refresh token (body transport)

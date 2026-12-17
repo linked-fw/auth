@@ -347,6 +347,12 @@ online. A `retryAfter` longer than a few seconds ends the check at once, with on
 when it has passed. A failure on the server answers `validateToken` with `action: 'retry'`, a rate
 limit with `action: 'rate_limited'`.
 
+Every mounted `ProvideAuth` shows the same session. One that mounts after the user signed in,
+refreshed or signed out shows that from its first render. A sign-out is a stop: until the user
+signs in again, no check or refresh signs them back in. One limit: a server-rendered root that
+hydrates only after the session changed renders the current session, so React reports a
+hydration mismatch for it and renders it on the client.
+
 A refresh does everything that can fail (loading the account, building the session, signing the
 access token) before it replaces the refresh token. So a failed refresh leaves the token valid and
 the client's retry works whenever it comes; only a reply lost after the token was replaced relies
