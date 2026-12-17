@@ -482,22 +482,17 @@ export function installServerCallRetry(): boolean {
   if (client.retryInstalled) return true;
   const proxyClass: any = LincdServerProxy;
   if (typeof proxyClass?.setAuthHandler === 'function') {
-    // `call` and `allowHeaders` come with server-utils 2.1; an older proxy ignores them
-    const handler: AuthHandler & {
-      allowHeaders?: (url: string, made: unknown, current: unknown, call?: CallState) => boolean;
-    } = {
-      beforeRequest: (url: string, _init: unknown, call?: CallState) => {
+    const handler: AuthHandler = {
+      beforeRequest: (url, _init, call) => {
         // the session this call is made in (before any refresh this request may trigger)
         if (call && call.generation === undefined) call.generation = getSessionGeneration();
         return beforeRequest(url);
       },
-      onUnauthorized: (url: string) => onUnauthorized(url),
+      onUnauthorized: (url) => onUnauthorized(url),
       // a request goes out (or out again) only within the session it was made in: never as
       // another user, nor without the session after a sign-out
-      allowHeaders: (url, _made, _current, call) =>
-        startsSession(url) ||
-        call?.generation === undefined ||
-        call.generation === getSessionGeneration(),
+      allowHeaders: (url, call) =>
+        startsSession(url) || call.generation === getSessionGeneration(),
     };
     proxyClass.setAuthHandler(handler);
     client.retryInstalled = true;
