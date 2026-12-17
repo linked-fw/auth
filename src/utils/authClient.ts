@@ -66,7 +66,15 @@ const FRESH_TOKEN_WINDOW_MS = 10 * 1000;
  * https://github.com/linked-fw/cli/blob/main/docs/architecture/shared-state-and-error-brands.md.
  */
 const client = sharedState('@_linked/auth', 'authClient', () => ({
+  /** The handler a refresh runs: the latest registered one still in `refreshHandlers`. */
   refreshHandler: undefined as RefreshHandler | undefined,
+  /** Registered refresh handlers, latest last: unregistering one restores the one before it. */
+  refreshHandlers: [] as RefreshHandler[],
+  /**
+   * Bumped by every sign-in, refresh and sign-out, in any `ProvideAuth`: an answer to a session
+   * request that arrives after a change is about an older session and is dropped.
+   */
+  sessionGeneration: 0,
   inFlight: undefined as Promise<boolean> | undefined,
   lastRefreshAtMs: 0,
   accessToken: undefined as string | undefined,
@@ -79,12 +87,36 @@ const client = sharedState('@_linked/auth', 'authClient', () => ({
   retryInstalled: false,
 }));
 
-/** Register what a refresh does. Returns a function that unregisters it. */
+/**
+ * Register what a refresh does. Returns a function that unregisters it, restoring the handler
+ * registered before (a second `ProvideAuth` that unmounts leaves the first one working).
+ * `undefined` removes every handler.
+ */
 export function setRefreshHandler(handler: RefreshHandler | undefined): () => void {
+  // a copy of this module from an older release may have created the shared state
+  const handlers = (client.refreshHandlers ??= []);
+  if (!handler) {
+    handlers.length = 0;
+    client.refreshHandler = undefined;
+    return () => {};
+  }
+  handlers.push(handler);
   client.refreshHandler = handler;
   return () => {
-    if (client.refreshHandler === handler) client.refreshHandler = undefined;
+    const index = handlers.lastIndexOf(handler);
+    if (index >= 0) handlers.splice(index, 1);
+    client.refreshHandler = handlers[handlers.length - 1];
   };
+}
+
+/** The current session generation (see `client.sessionGeneration`). */
+export function getSessionGeneration(): number {
+  return client.sessionGeneration ?? 0;
+}
+
+/** Record a session change: a sign-in, a refresh or a sign-out. */
+export function bumpSessionGeneration(): void {
+  client.sessionGeneration = getSessionGeneration() + 1;
 }
 
 /**

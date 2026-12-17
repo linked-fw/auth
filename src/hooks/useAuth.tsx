@@ -25,6 +25,8 @@ import {
   scheduleRefreshAt,
   setAccessToken,
   setRefreshHandler,
+  getSessionGeneration,
+  bumpSessionGeneration,
 } from '../utils/authClient.js';
 import type { RefreshTokenExpiry } from '../utils/token.js';
 import {
@@ -83,11 +85,12 @@ type SessionCheck =
 
 /**
  * `ENFORCE_SIGNIN` is registered once per runtime (server-utils cannot unregister a handler) and
- * calls the handler of the `ProvideAuth` that is mounted now, not of every one ever mounted.
+ * calls the latest mounted `ProvideAuth`'s handler; when that one unmounts, the one before it
+ * takes over again.
  */
 const enforceSignedIn = sharedState('@_linked/auth', 'enforceSignedIn', () => ({
   registered: false,
-  handler: undefined as undefined | (() => void),
+  handlers: [] as (() => void)[],
 }));
 
 /**
@@ -308,8 +311,10 @@ function useProvideAuth(signinRoute: string = '') {
   const [validating, setValidating] = useState<boolean>(
     defaultAuth ? false : true
   );
-  /** Bumped by every sign-in, refresh and sign-out: a check answered after a change is dropped. */
-  const sessionGeneration = useRef(0);
+  /** The session this provider last confirmed (what a superseded `validateToken` resolves to). */
+  const currentSession = useRef<AuthenticationResponse | undefined>(undefined);
+  /** False once this provider unmounted: a late answer must not touch the runtime's tokens. */
+  const mounted = useRef(false);
   /** Bumped when the server refuses a refresh (not when it gives no answer). */
   const refusedRefreshes = useRef(0);
   useQueryContext('user', user, SchemaPerson);
@@ -340,19 +345,21 @@ function useProvideAuth(signinRoute: string = '') {
     // A call the server refused because the request was not signed in: most often an access
     // token that expired while the tab slept. Try one refresh, and sign out only when the server
     // refused the session: a refresh without an answer keeps it, as every refresh does.
+    mounted.current = true;
     const onEnforceSignedIn = () => {
       const refusedBefore = refusedRefreshes.current;
       refreshAccessToken().then((ok) => {
         if (!ok && refusedRefreshes.current !== refusedBefore) signout();
       });
     };
-    enforceSignedIn.handler = onEnforceSignedIn;
+    enforceSignedIn.handlers.push(onEnforceSignedIn);
     if (!enforceSignedIn.registered) {
       enforceSignedIn.registered = true;
       Server.registerActionHandler(ENFORCE_SIGNED_IN, ({ preventDefault }) => {
-        if (!enforceSignedIn.handler) return;
+        const handler = enforceSignedIn.handlers[enforceSignedIn.handlers.length - 1];
+        if (!handler) return;
         preventDefault();
-        enforceSignedIn.handler();
+        handler();
       });
     }
 
@@ -394,7 +401,7 @@ function useProvideAuth(signinRoute: string = '') {
         pause = setTimeout(resolve, ms);
       });
     const recheck = () => {
-      if (stopped || checking || gaveUpAt !== sessionGeneration.current) return;
+      if (stopped || checking || gaveUpAt !== getSessionGeneration()) return;
       checkAtLoad();
     };
     const onOnline = () => {
@@ -412,7 +419,7 @@ function useProvideAuth(signinRoute: string = '') {
       }
     };
     const retryUntilAnswered = async () => {
-      const generation = sessionGeneration.current;
+      const generation = getSessionGeneration();
       for (let attempt = 0; ; attempt++) {
         const check = await checkSession();
         if (stopped || check.outcome !== 'unanswered') return;
@@ -428,7 +435,7 @@ function useProvideAuth(signinRoute: string = '') {
         clearTimeout(pause);
         wake = undefined;
         // stopped, or the user signed in or out meanwhile: this check has nothing left to do
-        if (stopped || sessionGeneration.current !== generation) return;
+        if (stopped || getSessionGeneration() !== generation) return;
       }
     };
     if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
@@ -453,10 +460,12 @@ function useProvideAuth(signinRoute: string = '') {
 
     return () => {
       stopped = true;
+      mounted.current = false;
       clearTimeout(pause);
       clearTimeout(quietRecheck);
       wake?.();
-      if (enforceSignedIn.handler === onEnforceSignedIn) enforceSignedIn.handler = undefined;
+      const enforceIndex = enforceSignedIn.handlers.lastIndexOf(onEnforceSignedIn);
+      if (enforceIndex >= 0) enforceSignedIn.handlers.splice(enforceIndex, 1);
       if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
       unregisterRefresh();
       removeVisibilityRefresh();
@@ -481,9 +490,11 @@ function useProvideAuth(signinRoute: string = '') {
     // user: QResult<Person>;
     // userAccount: QResult<UserAccount>;
   }): AuthenticationResponse => {
-    sessionGeneration.current++;
+    bumpSessionGeneration();
     //update the hook state, so a rerender is triggered with the updated auth values
     setAuthState(auth);
+    // a confirmed session ends any check still under way (e.g. a refresh during its pause)
+    setValidating(false);
 
     // update the user and userAccount before render
     setUser((previous) => keepIfUnchanged(previous, auth.user));
@@ -505,15 +516,15 @@ function useProvideAuth(signinRoute: string = '') {
       setAccessToken(accessToken);
     }
 
-    return {
-      // user,
-      // userAccount,
+    const session: AuthenticationResponse = {
       auth: auth,
       accessToken: accessToken || '',
       refreshToken: refreshToken || '',
       ...(refreshTokenExpiresIn !== undefined ? { refreshTokenExpiresIn } : {}),
       ...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
     };
+    currentSession.current = session;
+    return session;
   };
 
   const createAccount = (data: {
@@ -733,6 +744,9 @@ function useProvideAuth(signinRoute: string = '') {
   };
 
   const signout = async () => {
+    // a check or refresh still under way must not sign the user back in
+    bumpSessionGeneration();
+    currentSession.current = undefined;
     // reset the authentication instance
     setAuthState(null);
     setUser(null);
@@ -769,7 +783,8 @@ function useProvideAuth(signinRoute: string = '') {
    * a RequireAuth page that checks `userAccount` — a render loop.
    */
   const undoSignin = async () => {
-    sessionGeneration.current++;
+    bumpSessionGeneration();
+    currentSession.current = undefined;
     setAuthState(null);
     setUser(null);
     setUserAccount(null);
@@ -800,7 +815,7 @@ function useProvideAuth(signinRoute: string = '') {
    * failed, an empty or `retry` answer, a rate limit) the session and its tokens are kept.
    */
   const checkSession = async (): Promise<SessionCheck> => {
-    const generation = sessionGeneration.current;
+    const generation = getSessionGeneration();
     let response;
     let failed = false;
     try {
@@ -809,8 +824,9 @@ function useProvideAuth(signinRoute: string = '') {
       console.warn('@_linked/auth: could not check the session', err);
       failed = true;
     }
-    // the user signed in or out while this was under way: its answer is about an older session
-    if (sessionGeneration.current !== generation) return { outcome: 'superseded' };
+    // the user signed in or out while this was under way, or this provider is gone: the answer
+    // is about an older session
+    if (!mounted.current || getSessionGeneration() !== generation) return { outcome: 'superseded' };
     if (failed || isUnanswered(response) || (!response.error && !response.auth)) {
       return { outcome: 'unanswered', retryAfter: response?.retryAfter };
     }
@@ -838,7 +854,10 @@ function useProvideAuth(signinRoute: string = '') {
    */
   const validateToken = async () => {
     const check = await checkSession();
-    return check.outcome === 'confirmed' ? check.result : false;
+    if (check.outcome === 'confirmed') return check.result;
+    // another request confirmed or ended the session meanwhile: answer with where it stands now
+    if (check.outcome === 'superseded') return currentSession.current ?? false;
+    return false;
   };
 
   /**
@@ -846,6 +865,7 @@ function useProvideAuth(signinRoute: string = '') {
    * utils/authClient). A network error keeps the session: the next attempt may succeed.
    */
   const refreshSession = async (): Promise<boolean> => {
+    const generation = getSessionGeneration();
     let response;
     try {
       response = await callValidateToken(true);
@@ -853,6 +873,10 @@ function useProvideAuth(signinRoute: string = '') {
       console.warn('@_linked/auth: could not refresh the session', err);
       return false;
     }
+    // the user signed in or out while this was under way: its answer is about an older session.
+    // With a session now, a caller may retry with its token.
+    if (!mounted.current) return false;
+    if (getSessionGeneration() !== generation) return currentSession.current !== undefined;
     if (isUnanswered(response)) {
       // no answer (a server failure, a rate limit): keep the session, the next attempt may succeed
       return false;

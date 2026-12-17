@@ -2868,8 +2868,12 @@ export default class AuthBackendProvider extends BackendProvider {
       if (payload && !(options?.forceRefresh && refreshToken)) {
         const authentication = Auth.setAuthentication(request, payload);
         // Tell the client how long the server honours its refresh token.
+        // Optional information: a store failure here must not fail a verified access token.
         const refreshTokenExpiresAt = refreshToken
-          ? await findRefreshTokenExpiry(refreshToken)
+          ? await findRefreshTokenExpiry(refreshToken).catch((err) => {
+              console.warn('@_linked/auth: could not read the refresh token expiry', err);
+              return undefined;
+            })
           : undefined;
         // Re-set the access cookie when the browser does not hold this token as an httpOnly
         // cookie yet (it came from the header, or from a cookie written by an older client).
