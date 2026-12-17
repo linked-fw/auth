@@ -76,7 +76,7 @@ async function mount(name, el, ctx) {
   });
 }
 // server-utils 2.1+ asks the auth handler before a request goes out with changed headers
-const proxyCanRefuse = typeof (await import('@_linked/server-utils/utils/LincdServerProxy')).LincdServerProxy.prototype.headersAllowed === 'function';
+const proxyCanRefuse = await (await import('./proxyCanRefuse.mjs')).proxyCanRefuse();
 const sleep = (ms) => act(async () => new Promise((r) => setTimeout(r, ms)));
 afterEach(async () => {
   for (const name of Object.keys(roots)) { await act(async () => roots[name].unmount()); delete roots[name]; }

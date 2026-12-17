@@ -19,5 +19,7 @@ Only a refused session signs the user out now; a server that cannot answer keeps
   still under way, or started by a call made meanwhile, are dropped.
 - A call goes out, or out again after a 401, only for the user it was made for: not after another
   user signed in, a sign-out, or a refresh that came back for someone else. (With
-  `@_linked/server-utils` 2.1 this also covers the proxy's own resend and the send after a refresh.)
+  `@_linked/server-utils` 2.1 this also covers the proxy's own resend, the send after a refresh and
+  sessions kept in cookies.) This holds from the first refresh of a server-rendered page; calls
+  that start a session (sign-in, token check, refresh) are not held back.
 - A failing lookup of the refresh token's expiry no longer fails a valid access token.

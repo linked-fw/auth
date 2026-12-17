@@ -352,6 +352,35 @@ function isAuthCall(url: string): boolean {
   }
 }
 
+// Calls that start or check a session rather than act within one: a session change while they
+// are on their way does not make them someone else's (a sign-in after a reset still signs in;
+// their answers are matched to the session where they land).
+const SESSION_STARTING_CALLS = new Set([
+  'signinWithPassword',
+  'signinWithCode',
+  'signinDev',
+  'signinOAuth',
+  'signinTemporary',
+  'sendSigninCode',
+  'createAccount',
+  'createOAuthNonce',
+  'startNativeOidcSignin',
+  'completeNativeOidcSignin',
+  'validateToken',
+  'refreshSession',
+]);
+
+function startsSession(url: string): boolean {
+  if (!isAuthCall(url)) return false;
+  let path: string;
+  try {
+    path = new URL(url, 'http://local').pathname;
+  } catch {
+    path = url;
+  }
+  return SESSION_STARTING_CALLS.has(path.slice(path.lastIndexOf('/') + 1));
+}
+
 function withCurrentAuthorization(init: RequestInit): RequestInit {
   const headers: Record<string, string> = { ...((init?.headers as any) || {}) };
   if (client.accessToken) {
@@ -398,7 +427,7 @@ export function withAuthRetry(fetchFn: FetchLike): FetchLike {
     const generation = getSessionGeneration();
     await beforeRequest(url);
     // the refresh before sending ended the session or changed the user: do not send it as them
-    if (getSessionGeneration() !== generation) return notSentResponse();
+    if (!startsSession(url) && getSessionGeneration() !== generation) return notSentResponse();
     const sentInit = withCurrentAuthIfChanged(init);
     const first = await fetchFn.call(this, url, sentInit, ...rest);
     if (first?.status !== 401 || isAuthCall(url)) return first;
@@ -465,8 +494,10 @@ export function installServerCallRetry(): boolean {
       onUnauthorized: (url: string) => onUnauthorized(url),
       // a request goes out (or out again) only within the session it was made in: never as
       // another user, nor without the session after a sign-out
-      allowHeaders: (_url, _made, _current, call) =>
-        call?.generation === undefined || call.generation === getSessionGeneration(),
+      allowHeaders: (url, _made, _current, call) =>
+        startsSession(url) ||
+        call?.generation === undefined ||
+        call.generation === getSessionGeneration(),
     };
     proxyClass.setAuthHandler(handler);
     client.retryInstalled = true;

@@ -565,7 +565,11 @@ function useProvideAuth(signinRoute: string = '') {
       storeRefreshToken = true,
     }: { continuing?: boolean; storeRefreshToken?: boolean } = {}
   ): AuthenticationResponse => {
-    const previousUser = runtimeSession.current?.auth?.user?.id;
+    // the user this runtime is known to be signed in as; before its first sign-in, refresh or
+    // sign-out, the user the page was server-rendered for
+    const previousUser = isRuntimeSessionKnown()
+      ? runtimeSession.current?.auth?.user?.id
+      : defaultAuth?.user?.id;
     // (the first confirmation of a session is not a change: there was no other session before)
     if (!continuing || (previousUser !== undefined && previousUser !== auth?.user?.id)) {
       bumpSessionGeneration();
