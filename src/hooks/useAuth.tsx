@@ -976,7 +976,9 @@ function useProvideAuth(signinRoute: string = '') {
       return false;
     }
     continueSession(response, sent);
-    return true;
+    // the answer named another user (e.g. another tab signed in): a call that asked for this
+    // refresh was made for the earlier one and must not be resent as them
+    return getSessionGeneration() === generation;
   };
 
   /**

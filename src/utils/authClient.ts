@@ -371,6 +371,16 @@ async function beforeRequest(url: string): Promise<void> {
   }
 }
 
+/** What this package keeps per server call (server-utils' per-call context). */
+type CallState = { generation?: number };
+
+/** What a call gets that was not sent because the session changed since it was made. */
+function notSentResponse(): any {
+  return typeof Response === 'function'
+    ? new Response(null, { status: 401, statusText: 'Session changed' })
+    : { ok: false, status: 401, statusText: 'Session changed' };
+}
+
 /** After a 401: refresh once; true means "retry with the new token". */
 async function onUnauthorized(url: string): Promise<boolean> {
   if (isAuthCall(url) || !client.refreshHandler) return false;
@@ -385,8 +395,10 @@ async function onUnauthorized(url: string): Promise<boolean> {
  */
 export function withAuthRetry(fetchFn: FetchLike): FetchLike {
   return async function (this: any, url: string, init: RequestInit, ...rest: any[]) {
-    await beforeRequest(url);
     const generation = getSessionGeneration();
+    await beforeRequest(url);
+    // the refresh before sending ended the session or changed the user: do not send it as them
+    if (getSessionGeneration() !== generation) return notSentResponse();
     const sentInit = withCurrentAuthIfChanged(init);
     const first = await fetchFn.call(this, url, sentInit, ...rest);
     if (first?.status !== 401 || isAuthCall(url)) return first;
@@ -398,20 +410,26 @@ export function withAuthRetry(fetchFn: FetchLike): FetchLike {
       client.accessToken !== undefined &&
       (sentInit?.headers as any)?.Authorization !== `Bearer ${client.accessToken}`;
     // ...but only as the same user: a token for someone else means the session changed
-    if (tokenChanged && !sameSubject((sentInit?.headers as any)?.Authorization, client.accessToken)) {
+    if (tokenChanged && otherSubject((sentInit?.headers as any)?.Authorization, client.accessToken)) {
       return first;
     }
     if (!tokenChanged && !(await onUnauthorized(url))) return first;
+    // the refresh ended the session or came back for another user: not as them either
+    if (getSessionGeneration() !== generation) return first;
     return fetchFn.call(this, url, withCurrentAuthorization(init), ...rest);
   };
 }
 
-/** Whether the token in an Authorization header and `token` are issued to the same subject. */
-function sameSubject(authorization: unknown, token: string | undefined): boolean {
+/**
+ * Whether the token in an Authorization header and `token` are known to be issued to different
+ * subjects. Unknown (no header, an opaque token) is not "different": the session generation
+ * covers those cases.
+ */
+function otherSubject(authorization: unknown, token: string | undefined): boolean {
   if (typeof authorization !== 'string' || !token) return false;
-  const sent = decodeJwtPayload(authorization.replace(/^Bearer /, ''))?.sub;
+  const sent = decodeJwtPayload(authorization.replace(/^Bearer /i, ''))?.sub;
   const current = decodeJwtPayload(token)?.sub;
-  return sent !== undefined && sent === current;
+  return sent !== undefined && current !== undefined && sent !== current;
 }
 
 /** Use the newest token if the call was prepared with an older one (it refreshed meanwhile). */
@@ -435,9 +453,20 @@ export function installServerCallRetry(): boolean {
   if (client.retryInstalled) return true;
   const proxyClass: any = LincdServerProxy;
   if (typeof proxyClass?.setAuthHandler === 'function') {
-    const handler: AuthHandler = {
-      beforeRequest: (url) => beforeRequest(url),
-      onUnauthorized: (url) => onUnauthorized(url),
+    // `call` and `allowHeaders` come with server-utils 2.1; an older proxy ignores them
+    const handler: AuthHandler & {
+      allowHeaders?: (url: string, made: unknown, current: unknown, call?: CallState) => boolean;
+    } = {
+      beforeRequest: (url: string, _init: unknown, call?: CallState) => {
+        // the session this call is made in (before any refresh this request may trigger)
+        if (call && call.generation === undefined) call.generation = getSessionGeneration();
+        return beforeRequest(url);
+      },
+      onUnauthorized: (url: string) => onUnauthorized(url),
+      // a request goes out (or out again) only within the session it was made in: never as
+      // another user, nor without the session after a sign-out
+      allowHeaders: (_url, _made, _current, call) =>
+        call?.generation === undefined || call.generation === getSessionGeneration(),
     };
     proxyClass.setAuthHandler(handler);
     client.retryInstalled = true;

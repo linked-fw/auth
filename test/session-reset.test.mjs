@@ -96,6 +96,8 @@ async function mount(name, el, ctx, strict = false) {
     React.createElement(ProvideAuth, null, React.createElement(Probe, { name })));
   await act(async () => { roots[name].render(strict ? React.createElement(React.StrictMode, null, t) : t); });
 }
+// server-utils 2.1+ asks the auth handler before a request goes out with changed headers
+const proxyCanRefuse = typeof (await import('@_linked/server-utils/utils/LincdServerProxy')).LincdServerProxy.prototype.headersAllowed === 'function';
 const sleep = (ms) => act(async () => new Promise((r) => setTimeout(r, ms)));
 afterEach(async () => {
   for (const name of Object.keys(roots)) { await act(async () => roots[name].unmount()); delete roots[name]; }
@@ -112,12 +114,13 @@ const who = (name) => current[name]?.user?.id ?? null;
 // Controls: no switch -> resent as ada; sign-out in between (stop) -> never as another user.
 // ------------------------------------------------------------------------------------------------
 for (const [label, between] of [
-  // (attack 'bob signs in while ada's 401 is on its way' needs a server-utils change: its proxy
-  // resends a 401 call by itself when the headers changed meanwhile, before asking this package)
+  // the proxy itself resends a 401 call when the headers changed meanwhile: only server-utils
+  // with allowHeaders lets this package refuse that
+  ['attack: bob signs in while ada\'s 401 is on its way', 'bob'],
   ['control: nobody signs in', 'none'],
   ['control: ada signs out (server call fails, no reload)', 'signout'],
 ]) {
-  test(`RT9-1 ${label}`, async () => {
+  test(`RT9-1 ${label}`, { skip: between === 'bob' && !proxyCanRefuse && 'needs @_linked/server-utils with allowHeaders' }, async () => {
     await mount('a', 'root', { requestObject: {} });
     await act(async () => { await current.a.signinWithPassword('ada@x', 'pw'); });
     await sleep(20);
