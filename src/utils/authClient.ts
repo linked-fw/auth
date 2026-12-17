@@ -75,6 +75,8 @@ const client = sharedState('@_linked/auth', 'authClient', () => ({
    * request that arrives after a change is about an older session and is dropped.
    */
   sessionGeneration: 0,
+  /** The session the tokens stand for, as `ProvideAuth` last took it (opaque here). */
+  session: undefined as unknown,
   inFlight: undefined as Promise<boolean> | undefined,
   lastRefreshAtMs: 0,
   accessToken: undefined as string | undefined,
@@ -114,7 +116,17 @@ export function getSessionGeneration(): number {
   return client.sessionGeneration ?? 0;
 }
 
-/** Record a session change: a sign-in, a refresh or a sign-out. */
+/** The session the runtime's tokens stand for (set by `ProvideAuth`). */
+export function getRuntimeSession(): unknown {
+  return client.session;
+}
+
+/** Record the session the runtime's tokens stand for. */
+export function setRuntimeSession(session: unknown): void {
+  client.session = session;
+}
+
+/** Record a session change: a sign-in or a sign-out. */
 export function bumpSessionGeneration(): void {
   client.sessionGeneration = getSessionGeneration() + 1;
 }
@@ -397,6 +409,7 @@ export function installServerCallRetry(): boolean {
  * `Authorization` default header, cancel the scheduled refresh. Does not uninstall the retry hook.
  */
 export function resetAuthClient() {
+  client.session = undefined;
   setAccessToken(null);
   clearScheduledRefresh();
   client.accessToken = undefined;

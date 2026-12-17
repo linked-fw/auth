@@ -344,9 +344,9 @@ test('RT2-6 control: the refresh answered before the new sign-in', async () => {
   assert.equal(stored.get('refreshToken'), 'r-bob');
 });
 
-// A provider that unmounts with its page-load check in flight: a late refusal of that check must
-// not clear the tokens of the provider that is still mounted (they are the runtime's tokens).
-test('unmounted provider: its late refused check leaves the mounted provider signed in (attack)', async () => {
+// A provider that unmounts with its page-load check in flight: its answer is about the runtime's
+// session (one set of tokens), so a late refusal of that same session still ends it.
+test('unmounted provider: its late refusal of the same session still signs out', async () => {
   await mount('a', 'root');
   await act(async () => { await current.a.signinWithPassword('ada@example.test', 'pw'); });
   const beforeB = validateCalls.length;
@@ -355,8 +355,8 @@ test('unmounted provider: its late refused check leaves the mounted provider sig
   await until(() => validateCalls.length > beforeB);
   await unmount('b');
   await sleep(500);
-  assert.equal(who('a'), 'https://id.test/ada');
-  assert.equal(stored.get('refreshToken'), 'r-ada', "A's refresh token kept");
+  assert.equal(who('a'), null, 'the remaining provider shows the session ended');
+  assert.equal(stored.has('refreshToken'), false, 'the refused tokens are gone');
 });
 test('unmounted provider: control, the same check answered while B is mounted signs out', async () => {
   await mount('a', 'root');
