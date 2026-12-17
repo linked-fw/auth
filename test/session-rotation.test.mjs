@@ -1,228 +1,290 @@
-// Refresh-token rotation across checks, refreshes and several providers (review round 3).
-// The fake backend rotates like utils/sessions: a replaced token sent again is reuse.
-// Renders the BUILT hook (lib/esm) in jsdom against a fake backend that ROTATES refresh tokens
-// the way src/utils/sessions.ts does: a forced refresh replaces the presented token; presenting a
-// replaced token again (outside the grace window, simulated) is reuse and is refused.
-import { test, before, after, afterEach } from 'node:test';
+// A refresh replaces its token only after everything else succeeded: a failure before that
+// answers `retry` and leaves the token valid, however late the client retries. Refreshes of one
+// token in one process are queued; a refusal in `prepare` revokes the session. Server side,
+// against an in-memory refresh token store.
+import { test, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { JSDOM } from 'jsdom';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { serving } from './serving.mjs';
 
-const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div id="root2"></div></body></html>', {
-  url: 'http://localhost/',
-});
-globalThis.window = dom.window;
-globalThis._linked = dom.window._linked = { _modules: {}, _packages: {} };
-globalThis.document = dom.window.document;
-Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-let issued = 0;
-const token = () => {
-  const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  const now = Math.floor(Date.now() / 1000);
-  return `${enc({ alg: 'HS256' })}.${enc({ iat: now, exp: now + 900, jti: ++issued })}.sig`;
-};
-const auth = (who = 'ada') => ({
-  user: { id: `https://id.test/${who}`, givenName: who },
-  userAccount: { id: `https://app.test/account/${who}` },
-});
-// rotating store
-let live = 'r1';
-let nextId = 1;
-let reuse = 0;
-/** delays (ms) for the next validateToken calls, in order of arrival */
-let delays = [];
-/** literal answers for the next validateToken calls */
-let overrides = [];
-const calls = [];
-const server = http.createServer((req, res) => {
-  let body = '';
-  req.on('data', (c) => (body += c));
-  req.on('end', () => {
-    const send = (obj) =>
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
-    if (req.url.endsWith('/signout')) return send(true);
-    if (!req.url.endsWith('/validateToken')) return send(null);
-    const args = JSON.parse(body).args;
-    const sent = args[0];
-    const force = Boolean(args[1]?.forceRefresh);
-    const delay = delays.length ? delays.shift() : 0;
-    calls.push({ sent, force });
-    let answer;
-    if (overrides.length && force) {
-      // (one-off answers are for refreshes only: a stray check must not take them)
-      answer = overrides.shift();
-    } else if (!force) {
-      // valid access token: confirm and echo the presented refresh token (body transport)
-      answer = { auth: auth(), accessToken: token(), refreshToken: sent };
-    } else if (sent !== live) {
-      reuse++;
-      answer = { error: 'Invalid refresh token' };
-    } else {
-      live = `r${++nextId}`;
-      answer = { auth: auth(), accessToken: token(), refreshToken: live };
-    }
-    setTimeout(() => send(answer), delay);
-  });
-});
-await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 process.env.NODE_ENV = 'test';
-process.env.SITE_ROOT = `http://127.0.0.1:${server.address().port}`;
+process.env.SITE_ROOT = 'https://app.test';
+process.env.JWT_SECRET = 'unit-test-secret-unit-test-secret';
+process.env.SESSION_SECRET = 'unit-test-session-secret';
+const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-rotation-'));
+fs.mkdirSync(path.join(workDir, 'data'));
+process.chdir(workDir);
 
-const React = (await import('react')).default;
-const { act } = await import('react');
-const { createRoot } = await import('react-dom/client');
-const { AppContext } = await import('@_linked/server-utils/components/AppContext');
 const libDir = new URL('../lib/esm/', import.meta.url);
-const { ProvideAuth, useAuth } = await import(new URL('hooks/useAuth.js', libDir));
-const client = await import(new URL('utils/authClient.js', libDir));
-const tokens = await import(new URL('utils/token.js', libDir));
+const { Auth } = await import(new URL('utils/auth.js', libDir));
+const { default: AuthBackendProvider } = await import(new URL('backend.js', libDir));
+const sessions = await import(new URL('utils/sessions.js', libDir));
 
-const stored = new Map();
-const nativeStorage = () =>
-  tokens.setAuthTokenStorageMethods(
-    async (key) => stored.get(key),
-    async (key, value) => void stored.set(key, value),
-    async (key) => void stored.delete(key)
-  );
-before(nativeStorage);
-after(() => {
-  server.close();
-  tokens.setAuthTokenStorageMethods(undefined, undefined, undefined);
-});
-
-const current = {};
-const roots = {};
-function Probe({ name }) {
-  current[name] = useAuth();
-  return null;
-}
-async function mount(name = 'a', el = 'root') {
-  roots[name] = createRoot(document.getElementById(el));
-  await act(async () => {
-    roots[name].render(
-      React.createElement(
-        AppContext.Provider,
-        { value: {} },
-        React.createElement(ProvideAuth, null, React.createElement(Probe, { name }))
-      )
-    );
-  });
-}
-async function unmount(name) {
-  await act(async () => roots[name].unmount());
-  delete roots[name];
-}
-afterEach(async () => {
-  for (const name of Object.keys(roots)) await unmount(name);
-  client.resetAuthClient();
-  delays = [];
-  overrides = [];
-  calls.length = 0;
-  stored.clear();
-  live = 'r1';
-  nextId = 1;
-  reuse = 0;
-  nativeStorage();
-});
-async function until(check, timeoutMs = 10000) {
-  const start = Date.now();
-  while (!check()) {
-    if (Date.now() - start > timeoutMs) throw new Error('timed out');
-    await act(async () => new Promise((resolve) => setTimeout(resolve, 25)));
+const PERSON = { id: 'https://id.test/person/ada' };
+const ACCOUNT = { id: 'https://app.test/account/ada', email: 'ada@example.test', accountOf: PERSON };
+let accountGone = false;
+let accountDelay = 0;
+let accountReads = 0;
+/** Runs on every account read (`n`: its number): throw to fail it, return a value to answer it. */
+let onAccountRead = null;
+const fakeLincdServer = { callGenericBackendProvidersMethod: async () => {} };
+class TestProvider extends AuthBackendProvider {
+  async loadAccountForSession(id) {
+    accountReads++;
+    if (onAccountRead) {
+      const answer = await onAccountRead(accountReads);
+      if (answer !== undefined) return answer;
+    }
+    if (accountDelay) await new Promise((r) => setTimeout(r, accountDelay));
+    if (accountGone) return null;
+    return id === ACCOUNT.id ? { ...ACCOUNT } : null;
   }
+  async loadUserForSession() { return { ...PERSON }; }
 }
-const sleep = (ms) => act(async () => new Promise((r) => setTimeout(r, ms)));
-const who = (name = 'a') => current[name]?.user?.id ?? null;
-const storedSession = () => stored.set('accessToken', token()).set('refreshToken', 'r1');
+const BODY = { 'x-linked-auth-transport': 'body' };
+const provider = (headers = {}) =>
+  serving(new TestProvider(null, fakeLincdServer), { headers: { ...BODY, ...headers }, cookies: {} });
+const signin = () => Auth.onSigninSuccessful(provider(), { ...PERSON }, { ...ACCOUNT });
+const refresh = (t) => provider().validateToken(t, { forceRefresh: true });
+const aMinuteLater = () => new Date(Date.now() + 60_000);
+const failOnce = () => (onAccountRead = (n) => { if (n === 1) throw new Error('store blip'); });
 
-// ------------------------------------------------------------------------------------------------
-// RT3-1: a rotating refresh whose answer arrives after a non-rotating confirmation (validateToken,
-// the load check, an online re-check) is dropped as "superseded". On native the client then keeps
-// the REPLACED refresh token; the next refresh presents it and the server reads it as reuse.
-// ------------------------------------------------------------------------------------------------
-for (const [label, refreshDelay, confirmDelay] of [
-  ['attack: confirmation answered first', 300, 30],
-  ['control: refresh answered first', 30, 300],
-]) {
-  test(`RT3-1 ${label}: the rotated refresh token is what the client keeps`, async () => {
-    storedSession();
-    await mount();
-    await until(() => who() !== null); // load check confirmed (echo r1)
-    calls.length = 0;
-    delays = [refreshDelay, confirmDelay];
-    let refreshResult;
-    let confirmResult;
-    await act(async () => {
-      const r = client.refreshAccessToken(); // scheduled refresh / focus / 401 retry
-      await new Promise((res) => setTimeout(res, 10)); // the refresh request is sent first
-      const v = current.a.validateToken(); // readme pattern, an online re-check, ...
-      [refreshResult, confirmResult] = await Promise.all([r, v]);
-    });
-    assert.equal(calls.length, 2);
-    assert.equal(live, 'r2', 'the server rotated r1 -> r2');
-    const kept = stored.get('refreshToken');
-    // the next refresh (e.g. the scheduled one, after the 30 s grace window)
-    let next;
-    await act(async () => {
-      next = await client.refreshAccessToken();
-    });
-    assert.deepEqual(
-      { kept, reuse, next, user: who() },
-      { kept: 'r2', reuse: 0, next: true, user: 'https://id.test/ada' },
-      'the client keeps the rotated token, so the next refresh is not reuse and keeps the user'
+let store;
+const active = () => [...store.records.values()].filter((r) => !r.revokedAt && r.expiresAt > new Date());
+const snapshot = () => JSON.stringify([...store.records.values()]);
+const inFlight = () => globalThis[Symbol.for('@_linked/auth:sessions')]?.inFlight;
+let consoleSpies = [];
+beforeEach(() => {
+  store = new sessions.MemoryRefreshSessionStore();
+  sessions.setRefreshSessionStore(store);
+  accountGone = false; accountDelay = 0; accountReads = 0; onAccountRead = null;
+  consoleSpies = [mock.method(console, 'error', () => {}), mock.method(console, 'warn', () => {})];
+});
+afterEach(() => consoleSpies.forEach((spy) => spy.mock.restore()));
+
+/** Make the next store.create fail (after a delay, so the first refresh stays in flight). */
+function failNextCreate(delay = 60) {
+  const create = store.create.bind(store);
+  let failed = false;
+  store.create = async (record) => {
+    if (!failed) {
+      failed = true;
+      await new Promise((r) => setTimeout(r, delay));
+      throw new Error('store blip on create');
+    }
+    return create(record);
+  };
+}
+/** The successors written to the record of the only active token (each `replacedBy`). */
+function replacementsOfActiveToken() {
+  const original = active()[0].tokenHash;
+  const update = store.update.bind(store);
+  const replacements = [];
+  store.update = async (record, patch) => {
+    if (record.tokenHash === original && patch.replacedBy) replacements.push(patch.replacedBy);
+    return update(record, patch);
+  };
+  return replacements;
+}
+
+// --- a failure before the token is replaced -----------------------------------------------------
+
+test('a store failure while building the session answers retry; the same token refreshes a minute later', async () => {
+  const { refreshToken } = await signin();
+  failOnce();
+  const failed = await refresh(refreshToken);
+  assert.equal(failed.action, 'retry');
+  const later = await sessions.rotateRefreshToken(refreshToken, aMinuteLater());
+  assert.equal(later.ok, true, JSON.stringify(later));
+});
+
+test('control: a token that was replaced is reuse a minute later', async () => {
+  const { refreshToken } = await signin();
+  const ok = await refresh(refreshToken);
+  assert.ok(ok.refreshToken && ok.refreshToken !== refreshToken);
+  assert.deepEqual(await sessions.rotateRefreshToken(refreshToken, aMinuteLater()), { ok: false, reason: 'reused' });
+});
+
+test('the same token asked again after the first pause of the page-load check refreshes', async () => {
+  const { refreshToken } = await signin();
+  failOnce();
+  await refresh(refreshToken);
+  await new Promise((r) => setTimeout(r, 500));
+  const again = await refresh(refreshToken);
+  assert.ok(again.accessToken && again.refreshToken, JSON.stringify(again));
+});
+
+test('a failure after the token was replaced answers retry; a retry within the grace window works', async () => {
+  const { refreshToken } = await signin();
+  const setAuthentication = Auth.setAuthentication;
+  let thrown = false;
+  Auth.setAuthentication = function (req, a) {
+    if (!thrown && a?.sid) { thrown = true; throw new Error('failure after the token was replaced'); }
+    return setAuthentication.call(this, req, a);
+  };
+  try {
+    assert.equal((await refresh(refreshToken)).action, 'retry');
+    const second = await refresh(refreshToken);
+    assert.ok(second.accessToken && second.refreshToken, JSON.stringify(second));
+    // after the window it is reuse: the one case left to the grace window
+    assert.deepEqual(await sessions.rotateRefreshToken(refreshToken, aMinuteLater()), { ok: false, reason: 'reused' });
+  } finally {
+    Auth.setAuthentication = setAuthentication;
+  }
+});
+
+for (const [label, lookupFails] of [['fails', true], ['works (control)', false]]) {
+  test(`a valid access token is confirmed when the refresh token expiry lookup ${label}`, async () => {
+    const { accessToken, refreshToken } = await signin();
+    if (lookupFails) store.findByTokenHash = async () => { throw new Error('session store blip'); };
+    const answer = await provider({ authorization: `Bearer ${accessToken}` }).validateToken(refreshToken);
+    assert.ok(answer.auth && answer.accessToken, JSON.stringify(answer));
+  });
+}
+
+test('prepare that throws on the grace path stores no new token', async () => {
+  const { refreshToken } = await signin();
+  await refresh(refreshToken);
+  const size = store.records.size;
+  await assert.rejects(sessions.rotateRefreshToken(refreshToken, new Date(), async () => { throw new Error('x'); }));
+  assert.equal(store.records.size, size);
+});
+
+// --- refusals ------------------------------------------------------------------------------------
+
+test('an account that is gone refuses the refresh and revokes the session', async () => {
+  const { refreshToken } = await signin();
+  accountGone = true;
+  const answer = await refresh(refreshToken);
+  assert.equal(answer.error, 'Invalid refresh token');
+  assert.equal(answer.action, undefined);
+  assert.equal(active().length, 0);
+});
+
+test('an account that is gone while revoking fails: retry, and nothing written', async () => {
+  const { refreshToken } = await signin();
+  const before = snapshot();
+  accountGone = true;
+  store.findBySessionId = async () => { throw new Error('store blip on revoke'); };
+  const answer = await refresh(refreshToken);
+  assert.equal(answer.action, 'retry', JSON.stringify(answer));
+  assert.equal(snapshot(), before);
+});
+
+test('an idle session is refused before prepare runs, and revoked', async () => {
+  const { refreshToken } = await signin();
+  const limits = sessions.getSessionLimits();
+  sessions.setSessionLimits({ idleTtl: 1 });
+  try {
+    for (const r of store.records.values()) r.lastUsedAt = new Date(Date.now() - 5_000);
+    assert.equal((await refresh(refreshToken)).error, 'Invalid refresh token');
+    assert.equal(accountReads, 0, 'prepare must not run for a refused token');
+    assert.equal(active().length, 0);
+  } finally {
+    sessions.setSessionLimits(limits);
+  }
+});
+
+test('a reused token after the grace window is refused before prepare runs', async () => {
+  const { refreshToken } = await signin();
+  assert.ok((await refresh(refreshToken)).refreshToken);
+  accountReads = 0;
+  const late = await sessions.rotateRefreshToken(refreshToken, aMinuteLater(), async () => { accountReads++; return 1; });
+  assert.deepEqual(late, { ok: false, reason: 'reused' });
+  assert.equal(accountReads, 0);
+});
+
+// --- concurrent refreshes of one token -----------------------------------------------------------
+
+for (const n of [2, 3]) {
+  test(`${n} concurrent refreshes, the first fails before replacing: the token is replaced once`, async () => {
+    const { refreshToken } = await signin();
+    failNextCreate();
+    const replacements = replacementsOfActiveToken();
+    const answers = await Promise.all(Array.from({ length: n }, () => refresh(refreshToken)));
+    assert.equal(answers[0].action, 'retry');
+    assert.ok(answers.slice(1).every((a) => a.refreshToken), JSON.stringify(answers));
+    assert.equal(replacements.length, 1);
+  });
+}
+
+test('two concurrent refreshes, the first fails while building the session: the second succeeds', async () => {
+  const { refreshToken } = await signin();
+  failOnce();
+  const [first, second] = await Promise.all([refresh(refreshToken), refresh(refreshToken)]);
+  assert.equal(first.action, 'retry');
+  assert.ok(second.accessToken && second.refreshToken, JSON.stringify(second));
+});
+
+for (const n of [6, 1]) {
+  test(`${n} concurrent refresh${n === 1 ? '' : 'es'}: each answered in order, one replacement, the queue emptied`, async () => {
+    const { refreshToken } = await signin();
+    const replacements = replacementsOfActiveToken();
+    accountDelay = 10;
+    const order = [];
+    const answers = await Promise.all(
+      Array.from({ length: n }, (_, i) => refresh(refreshToken).then((a) => (order.push(i), a)))
     );
+    assert.ok(answers.every((a) => a.accessToken && a.refreshToken));
+    assert.equal(new Set(answers.map((a) => a.refreshToken)).size, n);
+    assert.deepEqual(order, [...Array(n).keys()]);
+    assert.equal(replacements.length, 1);
+    assert.equal(inFlight()?.size ?? 0, 0);
   });
 }
 
-// ------------------------------------------------------------------------------------------------
-// RT3-4: StrictMode double effects leave the provider's refresh and ENFORCE_SIGNIN handlers
-// registered once, and none after unmount.
-// ------------------------------------------------------------------------------------------------
-const clientState = () => globalThis[Symbol.for('@_linked/auth:authClient')];
-const enforceState = () => globalThis[Symbol.for('@_linked/auth:enforceSignedIn')];
-for (const [label, strict] of [
-  ['StrictMode', true],
-  ['control: plain mount', false],
+test('a waiter in the middle fails: it gets retry, the next one is answered', async () => {
+  const { refreshToken } = await signin();
+  onAccountRead = (n) => { if (n === 2) throw new Error('blip'); };
+  const [a, b, c] = await Promise.all([refresh(refreshToken), refresh(refreshToken), refresh(refreshToken)]);
+  assert.ok(a.accessToken);
+  assert.equal(b.action, 'retry');
+  assert.ok(c.accessToken, JSON.stringify(c));
+  assert.equal(inFlight()?.size ?? 0, 0);
+});
+
+test('the waiter takes the grace path: a fresh token in the same session, its own session built', async () => {
+  const { refreshToken } = await signin();
+  accountDelay = 30;
+  const [a, b] = await Promise.all([refresh(refreshToken), refresh(refreshToken)]);
+  assert.ok(a.refreshToken && b.refreshToken && a.refreshToken !== b.refreshToken);
+  assert.equal(accountReads, 2);
+  const sid = (t) => JSON.parse(Buffer.from(t.split('.')[1], 'base64url').toString()).sid;
+  assert.equal(sid(a.accessToken), sid(b.accessToken));
+});
+
+for (const [label, gone] of [
+  ['the account is gone for the waiter: refused, the whole session revoked', true],
+  ['control: the account is still there: both answered', false],
 ]) {
-  test(`RT3-4 ${label}: handlers registered while mounted, none after unmount`, async () => {
-    roots.s = createRoot(document.getElementById('root'));
-    const tree = React.createElement(AppContext.Provider, { value: {} },
-      React.createElement(ProvideAuth, null, React.createElement(Probe, { name: 's' })));
-    await act(async () => {
-      roots.s.render(strict ? React.createElement(React.StrictMode, null, tree) : tree);
-    });
-    assert.equal(typeof clientState().refreshHandler, 'function');
-    assert.equal(typeof enforceState().handler, 'function');
-    await unmount('s');
-    assert.equal(clientState().refreshHandler, undefined);
-    assert.equal(enforceState().handler, undefined);
+  test(`grace path: ${label}`, async () => {
+    const { refreshToken } = await signin();
+    onAccountRead = (n) => (gone && n === 2 ? null : undefined);
+    const [a, b] = await Promise.all([refresh(refreshToken), refresh(refreshToken)]);
+    assert.ok(a.accessToken);
+    if (gone) {
+      assert.deepEqual(
+        { error: b.error, action: b.action, accessToken: b.accessToken },
+        { error: 'Invalid refresh token', action: undefined, accessToken: undefined }
+      );
+      assert.equal(active().length, 0);
+      assert.ok(!(await refresh(a.refreshToken)).accessToken, 'the successor is revoked too');
+    } else {
+      assert.ok(b.accessToken);
+      assert.equal(active().length, 2);
+    }
   });
 }
 
-// ------------------------------------------------------------------------------------------------
-// RT3-5: the contract lists `{}` (neither auth nor error) as "no answer". The page-load check
-// keeps the session on it; a refresh (scheduler, focus, 401, ENFORCE_SIGNIN) signs out on it.
-// ------------------------------------------------------------------------------------------------
-for (const [label, answer] of [
-  ['attack: {}', {}],
-  ['control: null (no answer)', null],
-]) {
-  test(`RT3-5 ${label} to a refresh keeps the session`, async () => {
-    storedSession();
-    await mount();
-    await until(() => who() !== null);
-    overrides = [answer];
-    let ok;
-    await act(async () => {
-      ok = await client.refreshAccessToken();
-    });
-    assert.equal(ok, false);
-    assert.deepEqual(
-      { user: who(), refreshToken: stored.get('refreshToken') ?? null },
-      { user: 'https://id.test/ada', refreshToken: 'r1' },
-      'an answer that says nothing about the session keeps it'
-    );
-  });
-}
+test('grace path: a refusal whose revocation fails answers retry and writes nothing', async () => {
+  const { refreshToken } = await signin();
+  await refresh(refreshToken);
+  const before = snapshot();
+  accountGone = true;
+  store.findBySessionId = async () => { throw new Error('store blip on revoke'); };
+  const answer = await refresh(refreshToken);
+  assert.equal(answer.action, 'retry', JSON.stringify(answer));
+  assert.equal(snapshot(), before);
+});

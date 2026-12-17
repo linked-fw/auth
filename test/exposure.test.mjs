@@ -289,3 +289,10 @@ test('the OAuth account helpers are not provider methods', () => {
     assert.equal(AuthCredentialProvider.prototype[name], undefined, name);
   }
 });
+
+test('every call that starts or checks a session is public (a client calls it without one)', async () => {
+  const { SESSION_STARTING_CALLS } = await import(new URL('utils/authClient.js', libDir));
+  for (const m of SESSION_STARTING_CALLS) {
+    assert.equal(getOwnCallableLevel(AuthBackendProvider, m), 'public', m);
+  }
+});

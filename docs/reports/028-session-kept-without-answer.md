@@ -82,10 +82,15 @@ duplicate wrong-user checks in a fetch wrapper, and the page-load timer machiner
 
 | File | Covers |
 |---|---|
-| `test/session-unanswered.test.mjs` | page-load check outcomes and pauses, refresh outcomes, the bound, `ENFORCE_SIGNIN`, store failures answered `retry` |
-| `test/session-rotation.test.mjs` | prepare before replace, `refused`, queued rotations, the client keeping the rotated token |
-| `test/session-wrong-user.test.mjs` | a call resent after another user signed in, refreshes that name another user (before sending, after a 401), server-rendered and cookie sessions, late answers |
-| `test/session-signout.test.mjs` | the sign-out stop, sign-out during a refresh, explicit sign-ins ending the stop |
+| `test/session-unanswered.test.mjs` | page-load check outcomes and pauses, refresh outcomes, the bound, `ENFORCE_SIGNIN`, handler registration |
+| `test/session-rotation.test.mjs` | server: store failures answered `retry`, prepare before replace, `refused`, queued rotations |
+| `test/session-wrong-user.test.mjs` | a call resent after another user signed in, refreshes that name another user (before sending, after a 401), server-rendered and cookie sessions, late answers, the client keeping a rotated token |
+| `test/session-signout.test.mjs` | the sign-out stop, calls made during a sign-out, explicit sign-ins ending the stop |
+| `test/sessionHarness.mjs` | the shared jsdom harness and fake backend of the client tests |
 | `test/exposure.test.mjs` | every `SESSION_STARTING_CALLS` method is public |
 
-Removing the `allowHeaders` check makes the wrong-user and sign-out attack cases fail.
+Making `allowHeaders` always allow fails the attack cases where only the call's session holds it
+back: a 401 resent after another user signed in or after a sign-out, a refresh before sending that
+names another user (also on a server-rendered page) and a sign-out while a cookie-session call
+waits for its refresh. A refresh after a 401 that names another user is also held back by the
+refresh itself (it reports no answer, so nothing is resent).

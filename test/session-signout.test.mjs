@@ -1,247 +1,187 @@
-// A sign-out is a stop: nothing under way may sign the user back in (review round 7).
-// Red-team round 7 (client, 4ead913). Harness from test/session-late-mount.test.mjs, with a
-// fake backend whose 'user' methods answer 401 without a valid Authorization header (as the real
-// server does for `'user'` callables) and whose signout revokes the session of the refresh token
-// it is given. LIBDIR=<abs path to lib/esm/> selects the build under test.
-import { test, before, after, afterEach } from 'node:test';
+// A sign-out is a stop: nothing under way when the user signs out, or started by a call made
+// meanwhile, signs them back in, and the sign-out revokes the session the client really holds.
+// Only an explicit sign-in ends the stop.
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { pathToFileURL } from 'node:url';
-import { JSDOM } from 'jsdom';
+import {
+  act, auth, backend, callWhoami, client, current, header, mount, nativeStorage,
+  orderedSlowStorage, renders, slowWritingStorage, sleep, stored, storedSession, token, until, who,
+} from './sessionHarness.mjs';
 
-const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div id="root2"></div></body></html>', {
-  url: 'http://localhost/',
-});
-globalThis.window = dom.window;
-globalThis._linked = dom.window._linked = { _modules: {}, _packages: {} };
-globalThis.document = dom.window.document;
-Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+const ADA = 'https://id.test/ada';
+const BOB = 'https://id.test/bob';
 
-let issued = 0;
-const token = (who = 'ada') => {
-  const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  const now = Math.floor(Date.now() / 1000);
-  return `${enc({ alg: 'HS256' })}.${enc({ sub: who, iat: now, exp: now + 900, jti: ++issued })}.sig`;
-};
-const subOf = (authz) => {
-  try {
-    return JSON.parse(Buffer.from(authz.replace('Bearer ', '').split('.')[1], 'base64url')).sub;
-  } catch {
-    return null;
-  }
-};
-const auth = (who = 'ada') => ({
-  user: { id: `https://id.test/${who}`, givenName: who },
-  userAccount: { id: `https://app.test/account/${who}` },
-});
-let live = 'r1';
-let nextId = 1;
-const calls = [];
-const log = [];
-let whoamiMode = '401';
-const server = http.createServer((req, res) => {
-  let body = '';
-  req.on('data', (c) => (body += c));
-  req.on('end', () => {
-    const send = (obj, status = 200) =>
-      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
-    const args = body ? JSON.parse(body).args ?? [] : [];
-    if (req.url.endsWith('/signout')) {
-      const sent = args[0];
-      log.push({ signout: sent, authz: subOf(req.headers.authorization || '') });
-      if (sent && sent === live) { live = 'revoked'; return send(true); }
-      return send(Boolean(subOf(req.headers.authorization || '')));
-    }
-    if (req.url.includes('/whoami')) {
-      const sub = subOf(req.headers.authorization || '');
-      log.push({ whoami: sub });
-      if (sub) return send({ sub });
-      return whoamiMode === '401' ? send({}, 401) : send({ __action: 'ENFORCE_SIGNIN', args: [] });
-    }
-    if (!req.url.endsWith('/validateToken')) return send(null);
-    const sent = args[0];
-    const force = Boolean(args[1]?.forceRefresh);
-    calls.push({ sent, force });
-    let answer;
-    if (!force) answer = sent === live ? { auth: auth(), accessToken: token(), refreshToken: sent } : { error: 'Invalid refresh token' };
-    else if (sent !== live) answer = { error: 'Invalid refresh token' };
-    else {
-      live = `r${++nextId}`;
-      answer = { auth: auth(), accessToken: token(), refreshToken: live };
-    }
-    send(answer);
-  });
-});
-await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-process.env.NODE_ENV = 'test';
-process.env.SITE_ROOT = `http://127.0.0.1:${server.address().port}`;
+// --- native: an app call while signout() waits for storage ---------------------------------------
 
-const React = (await import('react')).default;
-const { act } = await import('react');
-const { createRoot } = await import('react-dom/client');
-const { AppContext } = await import('@_linked/server-utils/components/AppContext');
-const { Server } = await import('@_linked/server-utils/utils/Server');
-const libDir = new URL('../lib/esm/', import.meta.url);
-const { ProvideAuth, useAuth } = await import(new URL('hooks/useAuth.js', libDir));
-const client = await import(new URL('utils/authClient.js', libDir));
-const tokens = await import(new URL('utils/token.js', libDir));
-console.log('lib under test:', libDir.href);
-
-const stored = new Map();
-const fifoStorage = (d) => {
-  let tail = Promise.resolve();
-  const q = (fn) => (tail = tail.then(() => new Promise((r) => setTimeout(r, d))).then(fn));
-  tokens.setAuthTokenStorageMethods(
-    (key) => q(() => stored.get(key)),
-    (key, value) => q(() => void stored.set(key, value)),
-    (key) => q(() => void stored.delete(key))
-  );
-};
-const nativeStorage = () =>
-  tokens.setAuthTokenStorageMethods(
-    async (key) => stored.get(key),
-    async (key, value) => void stored.set(key, value),
-    async (key) => void stored.delete(key)
-  );
-before(nativeStorage);
-after(() => {
-  server.close();
-  tokens.setAuthTokenStorageMethods(undefined, undefined, undefined);
-});
-
-const current = {};
-const roots = {};
-function Probe({ name }) {
-  current[name] = useAuth();
-  return null;
+/**
+ * A backend that rotates like utils/sessions and whose signout revokes the session of the refresh
+ * token it is sent. `revoked()` tells whether the session the client held was revoked.
+ */
+function rotatingBackend() {
+  let live = 'r1';
+  let revoked = false;
+  backend.ok = (sent, force) => {
+    if (revoked || sent !== live) return { error: 'Invalid refresh token' };
+    if (force) live = `r${Number(live.slice(1)) + 1}`;
+    return { auth: auth(), accessToken: token(), refreshToken: live };
+  };
+  backend.signout = (sent) => (sent === live ? (revoked = true) : false);
+  return { revoked: () => revoked };
 }
-async function mount(name = 'a', el = 'root', appContext = {}) {
-  roots[name] = createRoot(document.getElementById(el));
-  await act(async () => {
-    roots[name].render(
-      React.createElement(AppContext.Provider, { value: appContext },
-        React.createElement(ProvideAuth, null, React.createElement(Probe, { name })))
-    );
-  });
-}
-afterEach(async () => {
-  for (const name of Object.keys(roots)) { await act(async () => roots[name].unmount()); delete roots[name]; }
-  client.resetAuthClient();
-  calls.length = 0; log.length = 0;
-  stored.clear();
-  live = 'r1'; nextId = 1; whoamiMode = '401';
-  nativeStorage();
-});
-async function until(check, timeoutMs = 10000) {
-  const start = Date.now();
-  while (!check()) {
-    if (Date.now() - start > timeoutMs) throw new Error('timed out');
-    await act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
-  }
-}
-const sleep = (ms) => act(async () => new Promise((r) => setTimeout(r, ms)));
-const who = (name = 'a') => current[name]?.user?.id ?? null;
-const hdr = () => {
-  const t = client.getCurrentAccessToken();
-  return t ? subOf(`Bearer ${t}`) : null;
-};
 
-// ------------------------------------------------------------------------------------------------
-// RT7-1: native, ordered storage. signout() now drops the Authorization header BEFORE it awaits
-// the stored refresh token. An app call made in that window (e.g. a screen reacting to the
-// sign-out, or a request already queued) goes out with no header; the server's 'user' method
-// answers 401 (or ENFORCE_SIGNIN); the 401 hook refreshes (lastRefreshAtMs was reset to 0); the
-// refresh's storage read is queued BEFORE signout's removals, reads the live refresh token, the
-// server rotates it, and the refresh -- which started after signout's generation bump -- is taken
-// as the current session: the user is signed back in, and signout revokes nothing (it sends the
-// rotated-out token).
-// ------------------------------------------------------------------------------------------------
-for (const mode of ['401', 'enforce']) {
-  for (const [label, inWindow] of [
-    ['attack: an app call goes out while signout awaits storage', true],
-    ['control: the same call after signout finished', false],
+for (const anonymous of ['401', 'enforce']) {
+  for (const [label, duringSignout] of [
+    ['made while signout() waits for storage', true],
+    ['made after signout() finished (control)', false],
   ]) {
-    test(`RT7-1 [${mode}] ${label}: signed out stays signed out`, async () => {
-      whoamiMode = mode;
-      stored.set('accessToken', token()).set('refreshToken', 'r1');
-      await mount('a', 'root');
-      await until(() => who('a') !== null && current.a.validating === false);
-      fifoStorage(30);
-      let res;
-      const p = current.a.signout();
+    test(`a call answered ${anonymous} ${label}: signed out stays signed out`, async () => {
+      nativeStorage();
+      const session = rotatingBackend();
+      backend.whoamiAnonymous = anonymous;
+      storedSession();
+      await mount();
+      await until(() => who() === ADA && current.a.validating === false);
+      orderedSlowStorage(30);
+      const signout = current.a.signout();
       let call;
-      if (inWindow) call = Server.call('@_linked/auth-test', 'whoami').catch((e) => ({ error: String(e) }));
-      await act(async () => { res = await p; });
-      if (!inWindow) call = Server.call('@_linked/auth-test', 'whoami').catch((e) => ({ error: String(e) }));
+      if (duringSignout) call = callWhoami();
+      await act(async () => { await signout; });
+      if (!duringSignout) call = callWhoami();
       await act(async () => { await call; });
       await sleep(400);
-      const outcome = {
-        a: who('a'),
-        header: hdr(),
-        stored: [...stored.keys()].sort(),
-        serverSessionLive: live !== 'revoked',
-      };
-      console.log(`RT7-1 [${mode}] ${label}:`, JSON.stringify({ res, outcome, log, calls }));
       assert.deepEqual(
-        outcome,
-        { a: null, header: null, stored: [], serverSessionLive: false },
-        'the sign-out is undone by a refresh that started after it'
+        { user: who(), header: header(), stored: [...stored.keys()], revoked: session.revoked() },
+        { user: null, header: null, stored: [], revoked: true }
       );
     });
   }
 }
 
-// RT7-1u: the same with unordered native storage (reads immediate, writes/removals land 150 ms
-// later): the call goes out 10 ms into signout, after both versions dropped the header.
-const slowStorage = (d) =>
-  tokens.setAuthTokenStorageMethods(
-    async (key) => stored.get(key),
-    async (key, value) => { await new Promise((r) => setTimeout(r, d)); stored.set(key, value); },
-    async (key) => { await new Promise((r) => setTimeout(r, d)); stored.delete(key); }
-  );
-for (const [label, inWindow] of [
-  ['attack: an app call 10 ms into signout (removals pending)', true],
-  ['control: the same call after signout finished', false],
+for (const [label, duringSignout] of [
+  ['made 10 ms into signout() while the removals are pending', true],
+  ['made after signout() finished (control)', false],
 ]) {
-  test(`RT7-1u ${label}: signed out stays signed out`, async () => {
-    stored.set('accessToken', token()).set('refreshToken', 'r1');
-    await mount('a', 'root');
-    await until(() => who('a') !== null && current.a.validating === false);
-    slowStorage(150);
-    const p = current.a.signout();
+  test(`storage that writes late: a call ${label}: signed out stays signed out`, async () => {
+    nativeStorage();
+    rotatingBackend();
+    backend.whoamiAnonymous = '401';
+    storedSession();
+    await mount();
+    await until(() => who() === ADA && current.a.validating === false);
+    slowWritingStorage(150);
+    const signout = current.a.signout();
     let call;
-    if (inWindow) {
+    if (duringSignout) {
       await new Promise((r) => setTimeout(r, 10));
-      call = Server.call('@_linked/auth-test', 'whoami').catch((e) => ({ error: String(e) }));
+      call = callWhoami();
     }
-    await act(async () => { await p; });
-    if (!inWindow) call = Server.call('@_linked/auth-test', 'whoami').catch((e) => ({ error: String(e) }));
+    await act(async () => { await signout; });
+    if (!duringSignout) call = callWhoami();
     await act(async () => { await call; });
     await sleep(400);
-    const outcome = { a: who('a'), header: hdr(), stored: [...stored.keys()].sort() };
-    console.log(`RT7-1u ${label}:`, JSON.stringify({ outcome, log, calls }));
-    assert.deepEqual(outcome, { a: null, header: null, stored: [] });
+    assert.deepEqual({ user: who(), header: header(), stored: [...stored.keys()] }, { user: null, header: null, stored: [] });
   });
 }
 
-// RT7-3 (held?): native StrictMode mount: the first effect run is stopped before its storage read
-// resolves; the second run must still set the header, and the first must not set it after cleanup.
-for (const [label, strict] of [['probe: StrictMode double effect', true], ['control: plain mount', false]]) {
-  test(`RT7-3 ${label}: the stored token becomes the header once, the user is shown`, async () => {
-    stored.set('accessToken', token()).set('refreshToken', 'r1');
-    fifoStorage(20);
-    const seen = [];
-    const orig = client.setAccessToken;
-    roots.a = createRoot(document.getElementById('root'));
-    const tree = React.createElement(AppContext.Provider, { value: {} },
-      React.createElement(ProvideAuth, null, React.createElement(Probe, { name: 'a' })));
-    await act(async () => { roots.a.render(strict ? React.createElement(React.StrictMode, null, tree) : tree); });
-    await until(() => who('a') !== null && current.a.validating === false);
+for (const strict of [true, false]) {
+  test(`native, ${strict ? 'StrictMode' : 'a plain mount'}: the stored token becomes the header once and the user is shown`, async () => {
+    nativeStorage();
+    rotatingBackend();
+    storedSession();
+    orderedSlowStorage(20);
+    await mount('a', { strict });
+    await until(() => who() === ADA && current.a.validating === false);
     await sleep(200);
-    const r = await Server.call('@_linked/auth-test', 'whoami');
-    console.log(`RT7-3 ${label}:`, JSON.stringify({ calls, log, r }));
-    assert.deepEqual({ a: who('a'), header: hdr(), whoami: r?.sub, refresh: stored.get('refreshToken') },
-      { a: 'https://id.test/ada', header: 'ada', whoami: 'ada', refresh: 'r1' });
+    const answer = await callWhoami();
+    assert.deepEqual(
+      { user: who(), header: header(), whoami: answer?.sub, refresh: stored.get('refreshToken') },
+      { user: ADA, header: 'ada', whoami: 'ada', refresh: 'r1' }
+    );
   });
 }
+
+// --- web: only an explicit sign-in ends the stop -----------------------------------------------------
+
+const serverRenderedAda = { context: { requestObject: { auth: auth('ada') } } };
+/** Every sign-in answers bob (the server call of a sign-out fails here, so nothing reloads). */
+function bobSignsIn() {
+  backend.signoutMode = 'fail';
+  backend.signin = () => ({ auth: auth('bob'), accessToken: token('bob'), refreshToken: 'rb' });
+}
+const signins = {
+  signinWithPassword: (a) => a.signinWithPassword('b@example.test', 'pw'),
+  signinWithCode: (a) => a.signinWithCode('b@example.test', '123456'),
+  signinTemporary: (a) => a.signinTemporary(),
+  createAccount: (a) => a.createAccount({ firstName: 'b', lastName: 'b', email: 'b@example.test', password: 'pw' }),
+  signinOAuth: (a) => a.signinOAuth('google', {}),
+  signinDev: (a) => a.signinDev({ webId: BOB, accessToken: 'x', refreshToken: 'y' }),
+  updateAuth: (a) => {
+    backend.serverUser = 'bob';
+    return a.updateAuth({ auth: auth('bob'), accessToken: token('bob'), refreshToken: 'rb' });
+  },
+};
+
+test('after a sign-out a refresh and a check are dropped and send nothing', async () => {
+  bobSignsIn();
+  await mount('a', serverRenderedAda);
+  await act(async () => { await current.a.signout(); });
+  backend.calls.length = 0;
+  let refreshed;
+  await act(async () => { refreshed = await client.refreshAccessToken(); });
+  const checked = await current.a.validateToken();
+  assert.deepEqual({ user: who(), refreshed, checked, calls: backend.calls }, { user: null, refreshed: false, checked: false, calls: [] });
+});
+
+for (const [name, signin] of Object.entries(signins)) {
+  test(`${name} after a sign-out ends the stop`, async () => {
+    bobSignsIn();
+    await mount('a', serverRenderedAda);
+    await act(async () => { await current.a.signout(); });
+    backend.serverUser = null;
+    await act(async () => { await signin(current.a); });
+    backend.calls.length = 0;
+    let refreshed;
+    await act(async () => { refreshed = await client.refreshAccessToken(); });
+    assert.deepEqual(
+      { user: who(), refreshed, calls: backend.calls, signedOut: client.isSignedOut() },
+      { user: BOB, refreshed: true, calls: ['validateToken'], signedOut: false }
+    );
+  });
+}
+
+test('a failing sign-in after a sign-out keeps the stop', async () => {
+  bobSignsIn();
+  await mount('a', serverRenderedAda);
+  await act(async () => { await current.a.signout(); });
+  backend.signin = () => ({ error: 'Wrong code', action: 'invalid_code' });
+  let result;
+  await act(async () => { result = await current.a.signinWithCode('b@example.test', '000000'); });
+  backend.calls.length = 0;
+  let refreshed;
+  await act(async () => { refreshed = await client.refreshAccessToken(); });
+  assert.deepEqual(
+    { user: who(), error: result.error, refreshed, calls: backend.calls },
+    { user: null, error: 'Wrong code', refreshed: false, calls: [] }
+  );
+});
+
+test('a sign-in, refreshes and a sign-out render a bounded number of times; an unchanged user keeps its identity', async () => {
+  bobSignsIn();
+  const consoleError = mock.method(console, 'error', () => {});
+  await mount();
+  await act(async () => { await current.a.signinWithPassword('b@example.test', 'pw'); });
+  const user = current.a.user;
+  for (let i = 0; i < 3; i++) await act(async () => { await client.refreshAccessToken(); });
+  const sameAfterRefresh = current.a.user === user;
+  backend.ok = () => ({ auth: auth('bob', { givenName: 'bob!' }), accessToken: token('bob'), refreshToken: 'rb' });
+  await act(async () => { await current.a.validateToken(); });
+  const changed = current.a.user !== user && current.a.user.givenName === 'bob!';
+  await act(async () => { await current.a.signout(); });
+  const errors = consoleError.mock.calls.map((c) => c.arguments.map(String).join(' '));
+  consoleError.mock.restore();
+  assert.deepEqual(
+    { sameAfterRefresh, changed, user: who(), reactErrors: errors.filter((e) => /Maximum update depth|getSnapshot/.test(e)) },
+    { sameAfterRefresh: true, changed: true, user: null, reactErrors: [] }
+  );
+  assert.ok(renders.a < 20, `bounded renders (${renders.a})`);
+});
