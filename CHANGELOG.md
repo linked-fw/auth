@@ -1,5 +1,14 @@
 # @\_linked/auth
 
+## 4.1.0
+
+### Minor Changes
+
+- [#199](https://github.com/linked-fw/auth/pull/199) [`9ecf954`](https://github.com/linked-fw/auth/commit/9ecf9547ceb380f690d49f42f25685c56b7e2bf7) Thanks [@carlenmy](https://github.com/carlenmy)! - Only a refused session signs the user out; when the server cannot answer, the session and
+  tokens are kept and checked again. A refresh replaces its token only after everything else
+  succeeded. Calls go out only for the session they were made in. Adds `action: 'retry'` and a
+  `prepare` step to `rotateRefreshToken`.
+
 ## 4.0.1
 
 ### Patch Changes
