@@ -2,8 +2,8 @@
  * The client side of keeping a session alive (browser and native; no React).
  *
  * - **Scheduler**: refreshes the access token REFRESH_LEAD_MS (60 s) before its `exp` — or half
- *   way through its lifetime when it lives less than two minutes — and again
- *   when the page becomes visible or focused with a token that is (nearly) expired — timers are
+ *   way through its lifetime when it lives less than two minutes — and again when the page
+ *   becomes visible, focused or online with a token that is (nearly) expired — timers are
  *   throttled or frozen in background tabs and while a laptop sleeps.
  * - **Single flight**: every caller that needs a refresh at the same moment (scheduler, focus,
  *   several failing calls) shares ONE in-flight refresh.
@@ -17,7 +17,6 @@
  */
 import { Server } from '@_linked/server-utils/utils/Server';
 import { LincdServerProxy } from '@_linked/server-utils/utils/LincdServerProxy';
-import type { AuthHandler } from '@_linked/server-utils/utils/LincdServerProxy';
 import { decodeJwtPayload } from './token.js';
 import { authCookieName } from './cookieNames.js';
 import { sharedState } from '@_linked/core/utils/sharedState';
@@ -67,6 +66,16 @@ const FRESH_TOKEN_WINDOW_MS = 10 * 1000;
  */
 const client = sharedState('@_linked/auth', 'authClient', () => ({
   refreshHandler: undefined as RefreshHandler | undefined,
+  /**
+   * Bumped by every sign-in, sign-out and change of user: an answer to a session request, or a
+   * call, made before a change is about an older session and is dropped.
+   */
+  sessionGeneration: 0,
+  /**
+   * Set by a sign-out until the next explicit sign-in: no check or refresh may sign the user
+   * back in meanwhile (a sign-out is a stop, whatever is still under way).
+   */
+  signedOut: false,
   inFlight: undefined as Promise<boolean> | undefined,
   lastRefreshAtMs: 0,
   accessToken: undefined as string | undefined,
@@ -87,6 +96,31 @@ export function setRefreshHandler(handler: RefreshHandler | undefined): () => vo
   };
 }
 
+/** The current session generation (see `client.sessionGeneration`). */
+export function getSessionGeneration(): number {
+  return client.sessionGeneration ?? 0;
+}
+
+/** Whether nothing changed the session since `generation` was read. */
+export function isCurrent(generation: number): boolean {
+  return getSessionGeneration() === generation && !client.signedOut;
+}
+
+/** Mark the runtime signed out until the next explicit sign-in (see `client.signedOut`). */
+export function setSignedOut(signedOut: boolean): void {
+  client.signedOut = signedOut;
+}
+
+/** Whether the user signed out and has not signed in since. */
+export function isSignedOut(): boolean {
+  return client.signedOut === true;
+}
+
+/** Record a session change: a sign-in or a sign-out. */
+export function bumpSessionGeneration(): void {
+  client.sessionGeneration = getSessionGeneration() + 1;
+}
+
 /**
  * Refresh the session now. Concurrent callers share one refresh (single flight). Resolves true
  * when a new access token was obtained, false when the refresh failed or nothing is registered.
@@ -95,7 +129,7 @@ export function refreshAccessToken(): Promise<boolean> {
   if (client.inFlight) return client.inFlight;
   const handler = client.refreshHandler;
   if (!handler) return Promise.resolve(false);
-  client.inFlight = Promise.resolve()
+  const refresh: Promise<boolean> = Promise.resolve()
     .then(handler)
     .then(
       (ok) => {
@@ -108,9 +142,11 @@ export function refreshAccessToken(): Promise<boolean> {
       }
     )
     .finally(() => {
-      client.inFlight = undefined;
+      // a sign-out may have dropped this one and a later session started its own meanwhile
+      if (client.inFlight === refresh) client.inFlight = undefined;
     });
-  return client.inFlight;
+  client.inFlight = refresh;
+  return refresh;
 }
 
 /** The access token currently held in memory (web) or last set (native). */
@@ -204,14 +240,14 @@ export function accessTokenNeedsRefresh(nowMs: number = Date.now()): boolean {
   return expiresAtMs !== undefined && nowMs >= expiresAtMs - client.currentLeadMs;
 }
 
-/** Called on visibilitychange / focus: refresh if the token expired while the tab slept. */
+/** Called on visibilitychange / focus / online: refresh if the token expired meanwhile. */
 export function refreshIfStale(nowMs: number = Date.now()): Promise<boolean> | undefined {
   if (!accessTokenNeedsRefresh(nowMs)) return undefined;
   return refreshAccessToken();
 }
 
 /**
- * Refresh when the page comes back (visible / focused) with a stale token. Idempotent; returns
+ * Refresh when the page comes back (visible, focused or online) with a stale token. Idempotent; returns
  * a function that removes the listeners.
  */
 export function installVisibilityRefresh(): () => void {
@@ -228,10 +264,12 @@ export function installVisibilityRefresh(): () => void {
   const onFocus = () => refreshIfStale();
   document.addEventListener('visibilitychange', onVisible);
   window.addEventListener('focus', onFocus);
+  window.addEventListener('online', onFocus);
   client.listenersInstalled = true;
   return () => {
     document.removeEventListener('visibilitychange', onVisible);
     window.removeEventListener('focus', onFocus);
+    window.removeEventListener('online', onFocus);
     client.listenersInstalled = false;
   };
 }
@@ -250,37 +288,52 @@ export function hasSessionHint(): boolean {
 // Retry on 401
 // ---------------------------------------------------------------------------------------------
 
-type FetchLike = (url: string, init: RequestInit, retries?: number) => Promise<Response>;
-
 /*
- * @_linked/server-utils 1.8 calls an `AuthHandler` (registered with
- * `LincdServerProxy.setAuthHandler`) around every HTTP `Server.call` / `customPost`: before the
- * request, and after a 401 — resolving true resends the call once with the then-current default
- * headers. `installServerCallRetry` registers one. With an older server-utils (an app that
- * resolves another copy) it falls back to wrapping `LincdServerProxy.prototype.fetchWithRetry`.
+ * `installServerCallRetry` registers an `AuthHandler` with `LincdServerProxy.setAuthHandler`:
+ * server-utils calls it around every HTTP `Server.call` / `customPost`, before the request and
+ * after a 401 (resolving true resends the call once with the then-current default headers), and
+ * asks `allowHeaders` before a request goes out, or out again, with changed headers.
  *
- * On the hook path the proxy rebuilds the retried request from the default headers, so the
- * `Authorization` default must always match the session: `setAccessToken(null)` removes it
- * (sign-out, failed refresh), and a refresh always sets the new token.
+ * The proxy rebuilds the retried request from the default headers, so the `Authorization`
+ * default must always match the session: `setAccessToken(null)` removes it (sign-out, failed
+ * refresh), and a refresh always sets the new token.
  */
 
-function isAuthCall(url: string): boolean {
+/** The method an RPC URL of this package calls, or undefined for any other URL. */
+function authMethodOf(url: string): string | undefined {
+  let path = url;
   try {
-    return new URL(url, 'http://local').pathname.startsWith(AUTH_CALL_PATH);
+    path = new URL(url, 'http://local').pathname;
   } catch {
-    return url.includes(AUTH_CALL_PATH);
+    // not a URL: match the string as given
   }
+  return path.startsWith(AUTH_CALL_PATH) ? path.slice(path.lastIndexOf('/') + 1) : undefined;
 }
 
-function withCurrentAuthorization(init: RequestInit): RequestInit {
-  const headers: Record<string, string> = { ...((init?.headers as any) || {}) };
-  if (client.accessToken) {
-    headers.Authorization = `Bearer ${client.accessToken}`;
-  } else {
-    // web after a server-rendered load: the renewed httpOnly cookie authenticates the retry
-    delete headers.Authorization;
-  }
-  return { ...init, headers };
+function isAuthCall(url: string): boolean {
+  return authMethodOf(url) !== undefined;
+}
+
+// Calls that start or check a session rather than act within one: a session change while they
+// are on their way does not make them someone else's (a sign-in after a reset still signs in;
+// their answers are matched to the session where they land).
+export const SESSION_STARTING_CALLS: ReadonlySet<string> = new Set([
+  'signinWithPassword',
+  'signinWithCode',
+  'signinDev',
+  'signinOAuth',
+  'signinTemporary',
+  'sendSigninCode',
+  'createAccount',
+  'createOAuthNonce',
+  'startNativeOidcSignin',
+  'completeNativeOidcSignin',
+  'validateToken',
+]);
+
+function startsSession(url: string): boolean {
+  const method = authMethodOf(url);
+  return method !== undefined && SESSION_STARTING_CALLS.has(method);
 }
 
 /** Before a call: if the token is already expired, refresh first (the call would fail anyway). */
@@ -299,65 +352,23 @@ async function onUnauthorized(url: string): Promise<boolean> {
 }
 
 /**
- * Wrap a fetch function with the refresh rules: refresh before sending with an expired token,
- * and after a 401 refresh once and retry once. The retry's response is returned as is — a second
- * 401 goes to the caller, so this cannot loop.
- */
-export function withAuthRetry(fetchFn: FetchLike): FetchLike {
-  return async function (this: any, url: string, init: RequestInit, ...rest: any[]) {
-    await beforeRequest(url);
-    const sentInit = withCurrentAuthIfChanged(init);
-    const first = await fetchFn.call(this, url, sentInit, ...rest);
-    if (first?.status !== 401 || isAuthCall(url)) return first;
-    // Another call refreshed while this one was under way: just retry with the new token.
-    const tokenChanged =
-      client.accessToken !== undefined &&
-      (sentInit?.headers as any)?.Authorization !== `Bearer ${client.accessToken}`;
-    if (!tokenChanged && !(await onUnauthorized(url))) return first;
-    return fetchFn.call(this, url, withCurrentAuthorization(init), ...rest);
-  };
-}
-
-/** Use the newest token if the call was prepared with an older one (it refreshed meanwhile). */
-function withCurrentAuthIfChanged(init: RequestInit): RequestInit {
-  const sent = (init?.headers as any)?.Authorization;
-  if (sent && client.accessToken && sent !== `Bearer ${client.accessToken}`) {
-    return withCurrentAuthorization(init);
-  }
-  return init;
-}
-
-/**
- * Make `Server.call` refresh and retry once on 401. Idempotent.
- *
- * Uses `LincdServerProxy.setAuthHandler` (server-utils 1.8+); with an older copy it falls back to
- * wrapping `LincdServerProxy.prototype.fetchWithRetry` (server-utils 1.4–1.7). With neither,
- * calls are not retried — the scheduler still refreshes ahead of expiry — and a warning is logged.
- * Returns false in that case.
+ * Make `Server.call` refresh before sending with an expired token, and refresh and retry once on
+ * a 401. A request goes out, or out again, only within the session it was made in: never as
+ * another user, nor without the session after a sign-out. Idempotent.
  */
 export function installServerCallRetry(): boolean {
   if (client.retryInstalled) return true;
-  const proxyClass: any = LincdServerProxy;
-  if (typeof proxyClass?.setAuthHandler === 'function') {
-    const handler: AuthHandler = {
-      beforeRequest: (url) => beforeRequest(url),
-      onUnauthorized: (url) => onUnauthorized(url),
-    };
-    proxyClass.setAuthHandler(handler);
-    client.retryInstalled = true;
-    return true;
-  }
-  const proto = proxyClass?.prototype;
-  if (proto && typeof proto.fetchWithRetry === 'function') {
-    proto.fetchWithRetry = withAuthRetry(proto.fetchWithRetry);
-    client.retryInstalled = true;
-    return true;
-  }
-  console.warn(
-    '@_linked/auth: this @_linked/server-utils has no hook for retrying calls after a refresh; ' +
-      'a call made with an expired token fails once before the session is refreshed.'
-  );
-  return false;
+  LincdServerProxy.setAuthHandler({
+    beforeRequest: (url, _init, call) => {
+      // the session this call is made in (before any refresh this request may trigger)
+      if (call && call.generation === undefined) call.generation = getSessionGeneration();
+      return beforeRequest(url);
+    },
+    onUnauthorized: (url) => onUnauthorized(url),
+    allowHeaders: (url, call) => startsSession(url) || call.generation === getSessionGeneration(),
+  });
+  client.retryInstalled = true;
+  return true;
 }
 
 /**
@@ -365,6 +376,9 @@ export function installServerCallRetry(): boolean {
  * `Authorization` default header, cancel the scheduled refresh. Does not uninstall the retry hook.
  */
 export function resetAuthClient() {
+  // forgetting the session is a session change: answers to earlier requests are dropped
+  bumpSessionGeneration();
+  client.signedOut = false;
   setAccessToken(null);
   clearScheduledRefresh();
   client.accessToken = undefined;

@@ -338,6 +338,10 @@ useEffect(() => {
 }, []);
 ```
 
+`validateToken` also resolves `false` when the server could not answer; the session is then
+kept. Only a refused session signs the user out, and after a sign-out nothing signs the user
+back in until they sign in again. Details: docs/reports/028.
+
 ### Sign-in and reset answers
 
 Sign-in and password reset give the same answer whether or not an account exists for the email,

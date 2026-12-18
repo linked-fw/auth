@@ -287,33 +287,17 @@ test('a call about to go out with an expired token refreshes first', async () =>
   assert.deepEqual(seen.map((s) => s.auth), ['Bearer token-fresh'], 'no failed request first');
 });
 
-test('server-utils 1.8: the retry is registered through setAuthHandler, not by patching', () => {
+test('the retry is registered through setAuthHandler', () => {
   client.installServerCallRetry();
   const handler = LincdServerProxy.getAuthHandler();
   assert.ok(handler?.beforeRequest && handler?.onUnauthorized, 'auth handler registered');
 });
 
-test('fallback for older server-utils: the fetch wrapper refreshes and retries once', async () => {
-  client.setAccessToken('token-1');
-  client.setRefreshHandler(async () => {
-    client.setAccessToken('token-2');
-    return true;
-  });
-  const sent = [];
-  const fakeFetch = async (url, init) => {
-    sent.push(init.headers.Authorization);
-    return { status: init.headers.Authorization === 'Bearer token-2' ? 200 : 401 };
-  };
-  const wrapped = client.withAuthRetry(fakeFetch);
-  const res = await wrapped('http://x/call/pkg/m', { headers: { Authorization: 'Bearer token-1' } });
-  assert.equal(res.status, 200);
-  assert.deepEqual(sent, ['Bearer token-1', 'Bearer token-2']);
-});
-
-test('installing twice wraps once', () => {
-  const before = LincdServerProxy.prototype.fetchWithRetry;
+test('installing twice registers one handler', () => {
   client.installServerCallRetry();
-  assert.equal(LincdServerProxy.prototype.fetchWithRetry, before);
+  const before = LincdServerProxy.getAuthHandler();
+  client.installServerCallRetry();
+  assert.equal(LincdServerProxy.getAuthHandler(), before);
 });
 
 // --- token storage ----------------------------------------------------------------------------

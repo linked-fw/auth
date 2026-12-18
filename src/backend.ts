@@ -2868,8 +2868,12 @@ export default class AuthBackendProvider extends BackendProvider {
       if (payload && !(options?.forceRefresh && refreshToken)) {
         const authentication = Auth.setAuthentication(request, payload);
         // Tell the client how long the server honours its refresh token.
+        // Optional information: a store failure here must not fail a verified access token.
         const refreshTokenExpiresAt = refreshToken
-          ? await findRefreshTokenExpiry(refreshToken)
+          ? await findRefreshTokenExpiry(refreshToken).catch((err) => {
+              console.warn('@_linked/auth: could not read the refresh token expiry', err);
+              return undefined;
+            })
           : undefined;
         // Re-set the access cookie when the browser does not hold this token as an httpOnly
         // cookie yet (it came from the header, or from a cookie written by an older client).
@@ -2899,8 +2903,11 @@ export default class AuthBackendProvider extends BackendProvider {
       };
     } catch (err) {
       console.error('@_linked/auth: token validation failed', err);
+      // A failure on this side (e.g. the store) says nothing about the session: `action: 'retry'`
+      // tells the client to keep it and ask again, rather than sign the user out.
       return {
         error: 'Token decoding error',
+        action: 'retry',
       };
     }
   }
@@ -2908,43 +2915,36 @@ export default class AuthBackendProvider extends BackendProvider {
   /**
    * Exchange a refresh token for a new access token (and a new refresh token).
    * The user and account are reloaded, and the app's providers can extend the session again
-   * (`initialAuthSession` / `extendAuthSession`), exactly as at sign-in.
+   * (`initialAuthSession` / `extendAuthSession`), exactly as at sign-in. A hook that throws is
+   * answered `retry` and the session is kept: to end one, revoke it (`revokeSession`).
    */
   protected async refreshSession(
     refreshToken: string
   ): Promise<AuthenticationResult> {
     const request = this.request;
     const response = this.response;
-    const rotation = await rotateRefreshToken(refreshToken);
+    // Everything that can fail runs before the token is replaced (a throw leaves it valid).
+    const rotation = await rotateRefreshToken(refreshToken, undefined, async ({ accountId, sessionId }) => {
+      const account = await this.loadAccountForSession(accountId);
+      // the account is gone; nothing may be refreshed for it any more
+      if (!account) return null;
+      const person = await this.loadUserForSession(account);
+      const authentication = await Auth.buildAuthSession(this, person, account);
+      const accessToken = await createAccessToken(authentication, undefined, sessionId);
+      return { authentication, accessToken };
+    });
     if (rotation.ok === false) {
       clearAuthCookies(request, response);
       return {
         error: 'Invalid refresh token',
       };
     }
-
-    const account = await this.loadAccountForSession(rotation.accountId);
-    if (!account) {
-      // the account is gone; nothing may be refreshed for it any more
-      await revokeSession(rotation.sessionId);
-      clearAuthCookies(request, response);
-      return {
-        error: 'Invalid refresh token',
-      };
-    }
-    const person = await this.loadUserForSession(account);
-
-    const authentication = await Auth.buildAuthSession(this, person, account);
-    const accessToken = await createAccessToken(
-      authentication,
-      undefined,
-      rotation.sessionId
-    );
+    // (an account that is gone refuses in prepare: the session is revoked, no token is issued)
+    const { authentication, accessToken } = rotation.prepared;
     const linkedAuth = Auth.setAuthentication(request, {
       ...authentication,
       sid: rotation.sessionId,
     });
-
     return deliverTokens(
       request,
       response,

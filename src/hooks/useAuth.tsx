@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Server } from '@_linked/server-utils/utils/Server';
 import { packageName } from '../package.js';
 import { Authentication } from '../shapes/Authentication.js';
@@ -25,6 +25,11 @@ import {
   scheduleRefreshAt,
   setAccessToken,
   setRefreshHandler,
+  getSessionGeneration,
+  bumpSessionGeneration,
+  isCurrent,
+  setSignedOut,
+  isSignedOut,
 } from '../utils/authClient.js';
 import type { RefreshTokenExpiry } from '../utils/token.js';
 import {
@@ -54,6 +59,64 @@ import type {
 import { useNavigate } from 'react-router-dom';
 
 export const ENFORCE_SIGNED_IN = 'ENFORCE_SIGNIN';
+
+/**
+ * Pauses between session checks at page load that got no answer, at least `retryAfter`. Then
+ * it stops validating and keeps the tokens. (The transport already retries a failed request.)
+ */
+const LOAD_CHECK_PAUSES_MS = [1000, 3000];
+/** The longest pause on the loading screen: a server asking for longer ends the check at once. */
+const MAX_LOAD_CHECK_PAUSE_MS = 3000;
+
+/** `retryAfter` (seconds) in milliseconds: 0 when absent or not a usable number. */
+function retryAfterMs(value: unknown): number {
+  const seconds = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+}
+
+/**
+ * What one session check learned: only `signed-out` ends the session. `superseded`: the session
+ * changed (a sign-in or sign-out) while the check was under way, so its answer was dropped.
+ */
+type SessionCheck =
+  | { outcome: 'confirmed'; result: AuthenticationResponse }
+  | { outcome: 'signed-out' }
+  | { outcome: 'superseded' }
+  | { outcome: 'unanswered'; retryAfter?: unknown };
+
+/**
+ * `ENFORCE_SIGNIN` is registered once per runtime (server-utils cannot unregister a handler) and
+ * calls the mounted `ProvideAuth`'s handler.
+ */
+const enforceSignedIn = sharedState('@_linked/auth', 'enforceSignedIn', () => ({
+  registered: false,
+  handler: undefined as (() => void) | undefined,
+}));
+
+/**
+ * What a refresh learned: `refused` ends the session; `unanswered` keeps it (no answer, or the
+ * session changed while the refresh was under way).
+ */
+type RefreshOutcome = 'ok' | 'refused' | 'unanswered';
+
+/**
+ * Refreshes in a row the server answered without a session (`action: 'retry'`, an empty answer)
+ * after which, once the access token has expired, the user is signed out: a server that keeps
+ * failing must not leave a signed-in screen whose every call fails.
+ */
+const MAX_UNANSWERED_REFRESHES = 3;
+
+/**
+ * A `validateToken` answer that says nothing about the session: none at all (a server error),
+ * a rate limit, or a failure on the server (`action: 'retry'`).
+ */
+function isUnanswered(response: any): boolean {
+  return (
+    !response ||
+    response.action === 'rate_limited' ||
+    response.action === 'retry'
+  );
+}
 
 /**
  * Keep the previous object when the new one holds the same data. Every refresh delivers a new
@@ -261,6 +324,13 @@ function useProvideAuth(signinRoute: string = '') {
   const [validating, setValidating] = useState<boolean>(
     defaultAuth ? false : true
   );
+  // The session the tokens stand for, as last taken or ended here (`known`). Before that, the
+  // user the page was server-rendered for.
+  const session = useRef<{ known: boolean; current?: AuthenticationResponse }>({
+    known: false,
+  });
+  // the outcome of the last refresh, and the refreshes in a row the server answered without one
+  const refreshes = useRef<{ last?: RefreshOutcome; unanswered: number }>({ unanswered: 0 });
   useQueryContext('user', user, SchemaPerson);
   useQueryContext('userAccount', userAccount, UserAccount);
 
@@ -268,7 +338,9 @@ function useProvideAuth(signinRoute: string = '') {
 
   useEffect(() => {
     //if the initial page request returned an auth object with updated tokens, then update state & tokens locally
-    if (requestObject?.linkedAuth) {
+    // Only for the page's first session: once it signed in, refreshed or signed out, the
+    // server-rendered tokens are out of date.
+    if (requestObject?.linkedAuth && !session.current.known) {
       let newAccessToken = requestObject.linkedAuth.accessToken;
       let newRefreshToken = requestObject.linkedAuth.refreshToken;
 
@@ -278,7 +350,7 @@ function useProvideAuth(signinRoute: string = '') {
         refreshToken: newRefreshToken,
         refreshTokenExpiresIn: requestObject.linkedAuth.refreshTokenExpiresIn,
         refreshTokenExpiresAt: requestObject.linkedAuth.refreshTokenExpiresAt,
-      });
+      }, { continuing: true });
     }
   }, [
     requestObject?.linkedAuth?.accessToken,
@@ -286,18 +358,32 @@ function useProvideAuth(signinRoute: string = '') {
   ]);
 
   useEffect(() => {
-    // A call the server refused because the request was not signed in: most often an access
-    // token that expired while the tab slept. Try one refresh before signing out.
-    Server.registerActionHandler(ENFORCE_SIGNED_IN, ({ preventDefault }) => {
-      preventDefault();
+    // A call refused as not signed in (often a token that expired while the tab slept): refresh
+    // once, and sign out only when the server refused that refresh.
+    const onEnforceSignedIn = () => {
       refreshAccessToken().then((ok) => {
-        if (!ok) signout();
+        // (a refresh that gave up after too many unanswered ones has signed out already)
+        if (!ok && refreshes.current.last === 'refused' && !isSignedOut()) signout();
       });
-    });
+    };
+    enforceSignedIn.handler = onEnforceSignedIn;
+    if (!enforceSignedIn.registered) {
+      enforceSignedIn.registered = true;
+      Server.registerActionHandler(ENFORCE_SIGNED_IN, ({ preventDefault }) => {
+        const handler = enforceSignedIn.handler;
+        if (!handler) return;
+        preventDefault();
+        handler();
+      });
+    }
 
     // Keep the session alive: refresh shortly before the access token expires (single flight),
     // again when the tab wakes up with a stale token, and once after a 401 (with one retry).
-    const unregisterRefresh = setRefreshHandler(refreshSession);
+    const unregisterRefresh = setRefreshHandler(async () => {
+      refreshes.current.last = undefined;
+      refreshes.current.last = await refreshSession();
+      return refreshes.current.last === 'ok';
+    });
     installServerCallRetry();
     const removeVisibilityRefresh = installVisibilityRefresh();
 
@@ -314,32 +400,72 @@ function useProvideAuth(signinRoute: string = '') {
       );
     }
 
+    // The page-load check signs out only on a refusal; without an answer it keeps the tokens,
+    // asks again after each pause, then stops validating (the next wake-up or page load checks).
+    let stopped = false;
+    let pause: ReturnType<typeof setTimeout> | undefined;
+    const checkAtLoad = async () => {
+      const generation = getSessionGeneration();
+      for (let attempt = 0; ; attempt++) {
+        const check = await checkSession();
+        if (stopped || check.outcome !== 'unanswered') return;
+        const wanted = retryAfterMs(check.retryAfter);
+        if (attempt >= LOAD_CHECK_PAUSES_MS.length || wanted > MAX_LOAD_CHECK_PAUSE_MS) return;
+        await new Promise((resolve) => {
+          pause = setTimeout(resolve, Math.max(LOAD_CHECK_PAUSES_MS[attempt], wanted));
+        });
+        // the user signed in or out meanwhile: this check has nothing left to do
+        if (stopped || !isCurrent(generation)) return;
+      }
+    };
+
     const init = async () => {
       if (isNativeTokenStorage()) {
-        // native: the stored access token is sent as the Authorization header
+        // native: the stored access token is sent as the Authorization header, unless a session
+        // was taken or ended while it was read (its header is newer)
+        const generation = getSessionGeneration();
         const token = await getAuthToken(ACCESS_TOKEN);
-        if (token) setAccessToken(token);
+        if (token && !stopped && isCurrent(generation)) setAccessToken(token);
       }
       if (!auth) {
         // No auth from a server render (apps, or an access cookie that expired). With a session
-        // to refresh, validateToken renews it; without one, the user is simply signed out.
+        // to refresh, the check renews it; without one, the user is simply signed out.
         if (isNativeTokenStorage() || hasSessionHint()) {
           setValidating(true);
-          await validateToken();
+          await checkAtLoad();
         }
-        setValidating(false);
+        if (!stopped) setValidating(false);
       }
     };
     init();
 
     return () => {
+      stopped = true;
+      clearTimeout(pause);
+      if (enforceSignedIn.handler === onEnforceSignedIn) enforceSignedIn.handler = undefined;
       unregisterRefresh();
       removeVisibilityRefresh();
     };
   }, []);
 
-  // update the authentication instance and the user and userAccount
-  const updateAuth = ({
+  /** Show a session, or none. A confirmed or ended session ends any check still under way. */
+  const showSession = (next: AuthenticationResponse | undefined) => {
+    session.current = { known: true, current: next };
+    refreshes.current.unanswered = 0;
+    setAuthState(next ? next.auth : null);
+    setUser((previous) => (next ? keepIfUnchanged(previous, next.auth.user) : null));
+    setUserAccount((previous) =>
+      next ? keepIfUnchanged(previous, next.auth.userAccount) : null
+    );
+    setValidating(false);
+  };
+
+  /**
+   * Take a session the server gave. A sign-in, or an answer naming another user, is a new
+   * session: requests and calls made before it are dropped (see `getSessionGeneration`).
+   */
+  const updateAuth = (
+    {
     auth,
     accessToken,
     refreshToken,
@@ -355,22 +481,31 @@ function useProvideAuth(signinRoute: string = '') {
     // TODO: which better use QResult or Shape?
     // user: QResult<Person>;
     // userAccount: QResult<UserAccount>;
-  }): AuthenticationResponse => {
-    //update the hook state, so a rerender is triggered with the updated auth values
-    setAuthState(auth);
-
-    // update the user and userAccount before render
-    setUser((previous) => keepIfUnchanged(previous, auth.user));
-    setUserAccount((previous) => keepIfUnchanged(previous, auth.userAccount));
+    },
+    {
+      continuing = false,
+      storeRefreshToken = true,
+    }: { continuing?: boolean; storeRefreshToken?: boolean } = {}
+  ): AuthenticationResponse => {
+    // the user signed in here; before the first sign-in, refresh or sign-out, the user the page
+    // was server-rendered for
+    const previousUser = session.current.known
+      ? session.current.current?.auth?.user?.id
+      : defaultAuth?.user?.id;
+    // (the first confirmation of a session is not a change: there was no other session before)
+    if (!continuing || (previousUser !== undefined && previousUser !== auth?.user?.id)) {
+      bumpSessionGeneration();
+    }
+    // an explicit sign-in ends a sign-out
+    if (!continuing) setSignedOut(false);
 
     // save tokens to storage only if provided: the access cookie lives until the token's exp,
     // the refresh cookie until the expiry the server returned (see storeAuthTokens)
-    storeAuthTokens({
-      accessToken,
-      refreshToken,
-      refreshTokenExpiresIn,
-      refreshTokenExpiresAt,
-    }).catch((err) =>
+    storeAuthTokens(
+      storeRefreshToken
+        ? { accessToken, refreshToken, refreshTokenExpiresIn, refreshTokenExpiresAt }
+        : { accessToken }
+    ).catch((err) =>
       console.warn('@_linked/auth: could not store tokens', err)
     );
 
@@ -379,15 +514,15 @@ function useProvideAuth(signinRoute: string = '') {
       setAccessToken(accessToken);
     }
 
-    return {
-      // user,
-      // userAccount,
+    const taken: AuthenticationResponse = {
       auth: auth,
       accessToken: accessToken || '',
       refreshToken: refreshToken || '',
       ...(refreshTokenExpiresIn !== undefined ? { refreshTokenExpiresIn } : {}),
       ...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
     };
+    showSession(taken);
+    return taken;
   };
 
   const createAccount = (data: {
@@ -607,10 +742,11 @@ function useProvideAuth(signinRoute: string = '') {
   };
 
   const signout = async () => {
-    // reset the authentication instance
-    setAuthState(null);
-    setUser(null);
-    setUserAccount(null);
+    // Drop the Authorization header and the scheduled refresh at once (a session change), and
+    // until the next sign-in let no check or refresh sign the user back in.
+    resetAuthClient();
+    setSignedOut(true);
+    showSession(undefined);
 
     // native clients pass their refresh token; browsers send the httpOnly cookie, which the
     // server clears along with the access cookie
@@ -618,7 +754,6 @@ function useProvideAuth(signinRoute: string = '') {
       ? await getAuthToken(REFRESH_TOKEN)
       : undefined;
 
-    resetAuthClient();
     // Capacitor Preferences is asynchronous. Do not reload until both values
     // are gone, otherwise iOS can restore the refresh token on the next mount.
     await Promise.all([
@@ -643,11 +778,8 @@ function useProvideAuth(signinRoute: string = '') {
    * a RequireAuth page that checks `userAccount` — a render loop.
    */
   const undoSignin = async () => {
-    setAuthState(null);
-    setUser(null);
-    setUserAccount(null);
-    setValidating(false);
     resetAuthClient();
+    showSession(undefined);
     removeAuthToken(ACCESS_TOKEN);
     removeAuthToken(REFRESH_TOKEN);
   };
@@ -660,67 +792,123 @@ function useProvideAuth(signinRoute: string = '') {
     const refreshToken = isNativeTokenStorage()
       ? await getAuthToken(REFRESH_TOKEN)
       : undefined;
-    return Server.call(
+    const response = await Server.call(
       packageName,
       'validateToken',
       refreshToken,
       forceRefresh ? { forceRefresh: true } : undefined
     );
+    return { response, sent: refreshToken };
   };
 
   /**
-   * Check whether the session is still valid (refreshing it if the access token expired).
-   *
-   * @returns the authentication response, or false when signed out
+   * The session an answer about the current session gives. A native client sends its refresh
+   * token and a confirmation echoes it back: that echo must not overwrite a token rotated
+   * meanwhile by another request, so only a new token is stored.
    */
-  const validateToken = async () => {
-    try {
-      const response = await callValidateToken();
-      if (!response || response.error) {
-        await undoSignin();
-        return false;
-      }
-      return updateAuth({
+  const continueSession = (response: any, sent: string | undefined) => {
+    const rotated = !!response.refreshToken && response.refreshToken !== sent;
+    return updateAuth(
+      {
         auth: response.auth,
         accessToken: response.accessToken,
         refreshToken: response.refreshToken,
         refreshTokenExpiresIn: response.refreshTokenExpiresIn,
         refreshTokenExpiresAt: response.refreshTokenExpiresAt,
-      });
-    } catch (err) {
-      await undoSignin();
-      return false;
-    }
+      },
+      { continuing: true, storeRefreshToken: rotated }
+    );
   };
 
   /**
-   * The refresh the scheduler, the focus handler and the 401 retry run (single flight, see
-   * utils/authClient). A network error keeps the session: the next attempt may succeed.
+   * Ask the server about the session. Only a refusal signs out; without an answer (the request
+   * failed, an empty or `retry` answer, a rate limit) the session and its tokens are kept.
    */
-  const refreshSession = async (): Promise<boolean> => {
+  const checkSession = async (): Promise<SessionCheck> => {
+    // after a sign-out only an explicit sign-in starts a session again
+    if (isSignedOut()) return { outcome: 'signed-out' };
+    const generation = getSessionGeneration();
     let response;
+    let sent: string | undefined;
+    let failed = false;
     try {
-      response = await callValidateToken(true);
+      ({ response, sent } = await callValidateToken());
     } catch (err) {
-      console.warn('@_linked/auth: could not refresh the session', err);
-      return false;
+      console.warn('@_linked/auth: could not check the session', err);
+      failed = true;
     }
-    if (!response) {
-      // no answer (server error): keep the session, the next attempt may succeed
-      return false;
+    // the user signed in or out while this was under way: the answer is about an older session.
+    // (An answer about the current session applies even if this provider unmounted meanwhile:
+    // it may carry the rotated refresh token, and the tokens are the runtime's.)
+    if (!isCurrent(generation)) return { outcome: 'superseded' };
+    if (failed || isUnanswered(response) || (!response.error && !response.auth)) {
+      return { outcome: 'unanswered', retryAfter: response?.retryAfter };
     }
-    if (response.error || !response.accessToken) {
+    if (response.error) {
       await undoSignin();
-      return false;
+      return { outcome: 'signed-out' };
     }
-    updateAuth({
-      auth: response.auth,
-      accessToken: response.accessToken,
-      refreshToken: response.refreshToken,
-      refreshTokenExpiresIn: response.refreshTokenExpiresIn,
-      refreshTokenExpiresAt: response.refreshTokenExpiresAt,
-    });
-    return true;
+    return {
+      outcome: 'confirmed',
+      result: continueSession(response, sent),
+    };
+  };
+
+  /**
+   * Check whether the session is still valid (refreshing it if the access token expired).
+   *
+   * @returns the authentication response, or false when signed out or when the server could not
+   *   answer (then the session is kept)
+   */
+  const validateToken = async () => {
+    const check = await checkSession();
+    if (check.outcome === 'confirmed') return check.result;
+    // another request confirmed or ended the session meanwhile: answer with where it stands now
+    if (check.outcome === 'superseded') return session.current.current ?? false;
+    return false;
+  };
+
+  /**
+   * The refresh the scheduler, the focus handler, the 401 retry and `ENFORCE_SIGNIN` run (single
+   * flight, see utils/authClient). Only a refusal ends the session; without an answer it is kept,
+   * unless the access token has expired and the server answered MAX_UNANSWERED_REFRESHES in a row
+   * without a session.
+   */
+  const refreshSession = async (): Promise<RefreshOutcome> => {
+    // after a sign-out only an explicit sign-in starts a session again
+    if (isSignedOut()) return 'unanswered';
+    const generation = getSessionGeneration();
+    let response;
+    let sent: string | undefined;
+    try {
+      ({ response, sent } = await callValidateToken(true));
+    } catch (err) {
+      // the request failed (offline, the server unreachable): the next attempt may succeed
+      console.warn('@_linked/auth: could not refresh the session', err);
+      return 'unanswered';
+    }
+    // the user signed in or out while this was under way: its answer is about an older session.
+    // A call that asked for this refresh was made for that older session: it must not be resent
+    // as whoever is signed in now.
+    if (!isCurrent(generation)) return 'unanswered';
+    if (isUnanswered(response) || (!response.error && !response.accessToken)) {
+      if (response?.action === 'rate_limited') return 'unanswered';
+      const expiresAt = getAccessTokenExpiresAt();
+      const expired = expiresAt !== undefined && Date.now() >= expiresAt;
+      if (++refreshes.current.unanswered >= MAX_UNANSWERED_REFRESHES && expired) {
+        signout().catch((err) => console.warn('@_linked/auth: could not sign out', err));
+        return 'refused';
+      }
+      return 'unanswered';
+    }
+    if (response.error) {
+      await undoSignin();
+      return 'refused';
+    }
+    continueSession(response, sent);
+    // the answer named another user (e.g. another tab signed in): a call that asked for this
+    // refresh was made for the earlier one and must not be resent as them
+    return isCurrent(generation) ? 'ok' : 'unanswered';
   };
 
   /**

@@ -245,7 +245,7 @@ const sessionState = sharedState('@_linked/auth', 'sessions', () => ({
     maxTtl: SESSION_MAX_TTL,
     refreshTtl: REFRESH_TOKEN_EXPIRES,
   } as SessionLimits,
-  inFlight: new Map<string, Promise<RotateResult>>(),
+  inFlight: new Map<string, Promise<RotateResult<any>>>(),
 }));
 
 /** Replace where refresh token records are kept (defaults to the graph via `RefreshToken`). */
@@ -335,11 +335,13 @@ async function sessionStartOf(record: RefreshSessionRecord): Promise<Date> {
   return start ?? new Date(0);
 }
 
-export type RotateResult =
+export type RotateResult<T = undefined> =
   | {
       ok: true;
       accountId: string;
       sessionId: string;
+      /** What `prepare` returned. */
+      prepared: T;
       /** The replacement token (also on a grace-window reuse: a fresh token in the same session). */
       refreshToken?: string;
       /** When the replacement token expires (absent with it). */
@@ -349,8 +351,9 @@ export type RotateResult =
       ok: false;
       /**
        * - `idle`: the session was not refreshed within AUTH_SESSION_IDLE_TTL;
-       * - `session-expired`: the session is older than AUTH_SESSION_MAX_TTL.
-       * Both revoke the session.
+       * - `session-expired`: the session is older than AUTH_SESSION_MAX_TTL;
+       * - `refused`: `prepare` returned null (e.g. the account is gone).
+       * These revoke the session.
        */
       reason:
         | 'malformed'
@@ -359,7 +362,8 @@ export type RotateResult =
         | 'revoked'
         | 'reused'
         | 'idle'
-        | 'session-expired';
+        | 'session-expired'
+        | 'refused';
     };
 
 function isActive(record: RefreshSessionRecord, now: Date) {
@@ -390,13 +394,24 @@ async function successorIsAlive(record: RefreshSessionRecord, now: Date) {
 }
 
 /**
- * Validate a raw refresh token and replace it with a new one in the same session.
- * See the module comment for the reuse and grace-window rules.
+ * The work a refresh does before its token is replaced (see `rotateRefreshToken`). Resolving
+ * `null` refuses the refresh: the session is revoked and no token is issued.
  */
-export function rotateRefreshToken(
+export type PrepareRotation<T> = (session: {
+  accountId: string;
+  sessionId: string;
+}) => Promise<T | null>;
+
+/**
+ * Validate a raw refresh token and replace it with a new one in the same session (reuse and
+ * grace-window rules: see the module comment). `prepare` runs before anything is written, so if
+ * it throws the token stays valid for a later retry.
+ */
+export function rotateRefreshToken<T = undefined>(
   rawToken: string,
-  now: Date = new Date()
-): Promise<RotateResult> {
+  now: Date = new Date(),
+  prepare?: PrepareRotation<T>
+): Promise<RotateResult<T>> {
   if (!looksLikeOpaqueRefreshToken(rawToken)) {
     // Includes every refresh token issued before tokens were stored (those were JWTs).
     return Promise.resolve({ ok: false, reason: 'malformed' });
@@ -405,16 +420,24 @@ export function rotateRefreshToken(
   // Two requests in this process presenting the same token: the second one waits for the
   // first and is then treated as a grace-window reuse rather than a theft.
   const pending = sessionState.inFlight.get(tokenHash);
-  if (pending) {
-    return pending.then(() => doRotate(tokenHash, now));
-  }
   const { inFlight } = sessionState;
-  const promise = doRotate(tokenHash, now).finally(() => inFlight.delete(tokenHash));
+  const run = () => doRotate(tokenHash, now, prepare);
+  // Queue behind the request already under way (run after it, whether it replaced the token or
+  // failed before doing so), and become the one the next request waits for: one at a time.
+  const promise: Promise<RotateResult<T>> = pending ? pending.then(run, run) : run();
   inFlight.set(tokenHash, promise);
+  const forget = () => {
+    if (inFlight.get(tokenHash) === promise) inFlight.delete(tokenHash);
+  };
+  promise.then(forget, forget);
   return promise;
 }
 
-async function doRotate(tokenHash: string, now: Date): Promise<RotateResult> {
+async function doRotate<T>(
+  tokenHash: string,
+  now: Date,
+  prepare: PrepareRotation<T> | undefined
+): Promise<RotateResult<T>> {
   const record = await sessionState.store.findByTokenHash(tokenHash);
   if (!record) {
     return { ok: false, reason: 'unknown' };
@@ -431,6 +454,8 @@ async function doRotate(tokenHash: string, now: Date): Promise<RotateResult> {
         // the session. The replaced record keeps pointing at its first successor, so presenting
         // it AFTER the grace window is still detected as reuse.
         const sessionStartedAt = await sessionStartOf(record);
+        const prepared = await runPrepare(prepare, record);
+        if (prepared === null) return refuse(record, now);
         const next = await issueRefreshToken(
           record.accountId,
           record.sessionId,
@@ -441,6 +466,7 @@ async function doRotate(tokenHash: string, now: Date): Promise<RotateResult> {
           ok: true,
           accountId: record.accountId,
           sessionId: record.sessionId,
+          prepared,
           refreshToken: next.refreshToken,
           refreshTokenExpiresAt: next.expiresAt,
         };
@@ -476,8 +502,12 @@ async function doRotate(tokenHash: string, now: Date): Promise<RotateResult> {
     return { ok: false, reason: 'session-expired' };
   }
 
-  // Create the replacement first: if revoking the old record fails, the user keeps a working
-  // session rather than losing it.
+  // Everything that can fail goes before the token is replaced.
+  const prepared = await runPrepare(prepare, record);
+  if (prepared === null) return refuse(record, now);
+
+  // Create the replacement first: if revoking the old record fails, the old token still works
+  // and a retry succeeds (the unsent replacement is never used and expires).
   const next = await issueRefreshToken(
     record.accountId,
     record.sessionId,
@@ -493,9 +523,23 @@ async function doRotate(tokenHash: string, now: Date): Promise<RotateResult> {
     ok: true,
     accountId: record.accountId,
     sessionId: record.sessionId,
+    prepared,
     refreshToken: next.refreshToken,
     refreshTokenExpiresAt: next.expiresAt,
   };
+}
+
+async function refuse(record: RefreshSessionRecord, now: Date): Promise<{ ok: false; reason: 'refused' }> {
+  await revokeSession(record.sessionId, now);
+  return { ok: false, reason: 'refused' };
+}
+
+function runPrepare<T>(
+  prepare: PrepareRotation<T> | undefined,
+  record: RefreshSessionRecord
+): Promise<T | null> {
+  if (!prepare) return Promise.resolve(undefined as T);
+  return prepare({ accountId: record.accountId, sessionId: record.sessionId });
 }
 
 /** The session a raw refresh token belongs to, if it is known. Does not validate it. */

@@ -636,3 +636,52 @@ test('a suspicious token (bad signature) is logged once, not on every request', 
     warn.mock.restore();
   }
 });
+
+// A server-side failure says nothing about the session: the client must be able to tell it
+// apart from a refused token, or it signs the user out over a store outage.
+test('validateToken answers a server-side failure with action "retry", a refused token without it', async () => {
+  const { refreshToken } = await signin();
+  class FailingProvider extends TestProvider {
+    async refreshSession() {
+      throw new Error('store unavailable');
+    }
+  }
+  const error = mock.method(console, 'error', () => {});
+  try {
+    const failed = await serving(new FailingProvider(null, fakeLincdServer), requestWith()).validateToken(
+      refreshToken
+    );
+    assert.equal(failed.action, 'retry');
+    assert.ok(failed.error, 'still an error for callers that only read error');
+  } finally {
+    error.mock.restore();
+  }
+  // positive control: a token the server refuses is a definite answer, not a retry
+  const refused = await refresh('not-a-real-refresh-token');
+  assert.ok(refused.error);
+  assert.equal(refused.action, undefined);
+});
+
+// Everything that can fail runs before the refresh token is replaced: a failure answers "retry"
+// and leaves the token as it was, so the client's retry works however late it comes.
+test('a refresh that fails while building the session answers "retry" and keeps the token valid', async () => {
+  const { refreshToken } = await signin();
+  class FailsWhileBuilding extends TestProvider {
+    async loadUserForSession() {
+      throw new Error('profile store unavailable');
+    }
+  }
+  const error = mock.method(console, 'error', () => {});
+  try {
+    const failed = await serving(new FailsWhileBuilding(null, fakeLincdServer), requestWith()).validateToken(
+      refreshToken
+    );
+    assert.ok(failed.error);
+    assert.equal(failed.action, 'retry', 'no answer: the client keeps the session and retries');
+  } finally {
+    error.mock.restore();
+  }
+  // a minute later (past the reuse grace window) the same token still refreshes
+  const later = await sessions.rotateRefreshToken(refreshToken, new Date(Date.now() + 60_000));
+  assert.equal(later.ok, true, `the token was not replaced: ${JSON.stringify(later)}`);
+});
